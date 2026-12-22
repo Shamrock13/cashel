@@ -328,7 +328,7 @@ def parse_iptables(filepath: str) -> tuple[dict, str | None]:
       ``is_ipv6``  — True if ip6tables-save format detected
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             content = fh.read()
     except OSError as exc:
         return {}, f"Failed to read iptables file: {exc}"
@@ -646,7 +646,7 @@ def audit_iptables(filepath: str) -> tuple[list[dict], dict]:
             _iptables_f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 "",
                 id="CASHEL-IPTABLES-PARSE-001",
                 title="iptables ruleset could not be parsed",
@@ -776,7 +776,7 @@ def parse_nftables(filepath: str) -> tuple[list, str | None]:
     Returns (tables_list, error_or_None).
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             content = fh.read()
     except OSError as exc:
         return [], f"Failed to read nftables file: {exc}"
@@ -785,13 +785,9 @@ def parse_nftables(filepath: str) -> tuple[list, str | None]:
     if not stripped:
         return [], "Empty nftables ruleset file."
 
-    # Try JSON first
     if stripped.startswith("{") or stripped.startswith("["):
-        tables, err = _parse_nftables_json(stripped)
-        if not err:
-            return tables, None
+        return _parse_nftables_json(stripped)
 
-    # Fallback to text format
     if not re.search(r"\btable\b|\bchain\b", content):
         return [], (
             "Unrecognized format: expected 'nft list ruleset' text output "
@@ -1099,7 +1095,7 @@ def audit_nftables(filepath: str) -> tuple[list[dict], list]:
             _nftables_f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 "",
                 id="CASHEL-NFTABLES-PARSE-001",
                 title="nftables ruleset could not be parsed",

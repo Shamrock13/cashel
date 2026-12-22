@@ -48,12 +48,17 @@ Set `CASHEL_PDF_PAGE_FORMAT` to override the default `Letter` page size, or
 |---|---|---|---|
 | `CASHEL_SECRET` | **Yes** | — | Flask `SECRET_KEY`. Generate with `openssl rand -hex 32`. Sessions survive restarts only when this is set. |
 | `CASHEL_KEY_FILE` | **Yes** | `~/.config/cashel/cashel.key` | Path to the Fernet encryption key used to encrypt stored SSH passwords and API keys. Must persist across restarts. |
+| `CASHEL_KNOWN_HOSTS` | No | `known_hosts` beside `CASHEL_KEY_FILE` | Pinned SSH host keys of audited devices. Must persist across restarts. |
+| `CASHEL_SKIP_SCHEDULER` | No | unset | Set to `1` only when you run `python -m cashel.scheduler_service` yourself. |
+| `CASHEL_ADVISORY_REFRESH` | No | `1` | Set to `0` to stop the daily advisory download, for example on a server without internet access. |
+| `CASHEL_ADVISORY_DIR` | No | `advisories` beside `CASHEL_DB` | Where advisory data is kept. Must persist across restarts. |
 | `CASHEL_DB` | No | `/data/cashel.db` | SQLite database path. |
+| `SETTINGS_FILE` | No | `/data/settings.json` in the Docker image, else `~/.config/cashel/settings.json` | Settings, including email and the login switch. Must persist across restarts. |
 | `UPLOAD_FOLDER` | No | `/tmp/cashel_uploads` | Temporary uploaded config storage. Use `/data/uploads` in Docker/Render so the path is writable. |
 | `REPORTS_FOLDER` | No | `/tmp/cashel_reports` | Generated report storage. Use `/data/reports` in Docker/Render. |
 | `PLAYWRIGHT_BROWSERS_PATH` | No | Playwright default | Browser install path. Docker images set this to `/ms-playwright` for non-root PDF rendering. |
 | `CASHEL_SECURE_COOKIES` | No | `false` | Set to `true` when serving over HTTPS. Marks session cookie with `Secure` flag. |
-| `WEB_CONCURRENCY` | No | `1` | Gunicorn worker count. Keep at `1` on single-CPU hosts to avoid OOM. |
+| `WEB_CONCURRENCY` | No | `2` | Gunicorn worker count. Set to `1` on single-CPU hosts to avoid OOM. |
 | `PORT` | No | `5000` | Internal port Gunicorn binds to (do not expose directly). |
 
 Generate required secrets:
@@ -88,12 +93,14 @@ cashel-prod/
 ```yaml
 services:
   cashel:
-    image: ghcr.io/shamrock13/cashel:latest
+    container_name: cashel
+    build: https://github.com/Shamrock13/cashel.git
     restart: unless-stopped
     environment:
       CASHEL_SECRET: "${CASHEL_SECRET}"
       CASHEL_KEY_FILE: /keys/cashel.key
       CASHEL_DB: /data/cashel.db
+      SETTINGS_FILE: /data/settings.json
       CASHEL_SECURE_COOKIES: "true"
       WEB_CONCURRENCY: "1"
     volumes:
@@ -201,6 +208,7 @@ UPLOAD_FOLDER=/data/uploads
 REPORTS_FOLDER=/data/reports
 CASHEL_KEY_FILE=/data/cashel.key
 CASHEL_DB=/data/cashel.db
+SETTINGS_FILE=/data/settings.json
 WEB_CONCURRENCY=1
 ```
 
@@ -218,12 +226,14 @@ Caddy handles TLS automatically via ACME/Let's Encrypt — no manual certificate
 ```yaml
 services:
   cashel:
-    image: ghcr.io/shamrock13/cashel:latest
+    container_name: cashel
+    build: https://github.com/Shamrock13/cashel.git
     restart: unless-stopped
     environment:
       CASHEL_SECRET: "${CASHEL_SECRET}"
       CASHEL_KEY_FILE: /keys/cashel.key
       CASHEL_DB: /data/cashel.db
+      SETTINGS_FILE: /data/settings.json
       CASHEL_SECURE_COOKIES: "true"
     volumes:
       - ./data:/data
@@ -279,28 +289,42 @@ After setup, auth is enabled automatically. Store the admin credentials somewher
 
 ## Persistent Volumes
 
-Two paths **must** survive container restarts and re-deploys:
+Three paths **must** survive container restarts and re-deploys:
 
 | Path | Contents | Risk if lost |
 |---|---|---|
-| `/data/cashel.db` | All audits, history, users, schedules, settings | **All data lost** |
+| `/data/cashel.db` | All audits, history, users, schedules | **All data lost** |
 | `/keys/cashel.key` (or `CASHEL_KEY_FILE`) | Fernet encryption key | Encrypted SSH passwords and API keys become unreadable |
+| `/data/settings.json` (or `SETTINGS_FILE`) | Settings, such as email and alerts | Settings return to their defaults. Login stays required once there are users. |
 
-Back up both. The database is a single SQLite file — a simple `cp` or `rsync` is sufficient.
+Back up all three. Do not copy `cashel.db` with `cp` while Cashel is running: recent changes are in a second file (`cashel.db-wal`), so the copy can miss them. This command makes a complete copy from the running container:
 
 ```bash
-# Quick backup
-cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
+docker exec cashel python -c "import sqlite3; sqlite3.connect('/data/cashel.db').backup(sqlite3.connect('/data/backup.db'))"
+docker cp cashel:/data/backup.db "backups/cashel_$(date +%Y%m%d).db"
+docker cp cashel:/data/cashel.key backups/   # or your CASHEL_KEY_FILE
+docker cp cashel:/data/settings.json backups/
 ```
+
+To restore, stop Cashel, delete `cashel.db-wal` and `cashel.db-shm`, put the copy back as `cashel.db`, and start it again.
 
 ---
 
 ## Upgrade Procedure
 
-1. Pull the new image:
+**Once, if `/data/settings.json` does not exist yet:** earlier Docker images kept settings inside the container, where an upgrade deletes them. Move them to the data volume before you replace the container, and set `SETTINGS_FILE=/data/settings.json` in your compose file:
+
+The commands on this page use the container name `cashel`. `docker ps` shows yours.
+
+```bash
+docker exec cashel cp /home/cashel/.config/cashel/settings.json /data/settings.json
+```
+
+1. Back up the three files above, then build the new version:
    ```bash
-   docker compose pull cashel
+   docker compose build --pull cashel
    ```
+   There is no prebuilt image to pull. If your compose file has `build: .`, run `git pull` first. In the repository's own compose file the service is called `app`.
 2. Restart the container (SQLite schema migrations run automatically on startup):
    ```bash
    docker compose up -d cashel
@@ -311,6 +335,8 @@ cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
    ```
 
 No manual database migrations are required. The schema uses `CREATE TABLE IF NOT EXISTS` — new tables and columns are added automatically on startup.
+
+To go back to the earlier version, build it again (`git checkout <old version>`, or add `#<old version>` to the `build` address) and start it. Upgrades only add tables and columns, so the earlier version can read the database. Restore the backup from before the upgrade only if the data itself is wrong.
 
 ---
 
@@ -328,7 +354,9 @@ No manual database migrations are required. The schema uses `CREATE TABLE IF NOT
 }
 ```
 
-Use this endpoint for container health checks, load balancer probes, and uptime monitoring.
+`scheduler_running` is false when the scheduler has not checked in for 60 seconds.
+
+Use `/livez` for container and load balancer probes. Use `/health/scheduler` for uptime monitoring: it returns `503` when scheduled audits have stopped, even while the web page still works. Both are public.
 
 ---
 
@@ -347,10 +375,8 @@ Use the `X-API-Key` header for API-key authentication. The legacy
 application logs, browser history, proxy logs, monitoring systems, and referrer
 headers.
 
-`CASHEL_ALLOW_QUERY_API_KEY` defaults to `true` for backward compatibility. Set
-`CASHEL_ALLOW_QUERY_API_KEY=false` to reject query-string API keys while keeping
-`X-API-Key` authentication enabled. False values include `false`, `0`, `no`, and
-`off`.
+Query-string keys are rejected by default. Set `CASHEL_ALLOW_QUERY_API_KEY=true`
+only while you move an old client to the header.
 
 ---
 
@@ -358,7 +384,7 @@ headers.
 
 - [ ] `CASHEL_SECRET` is set and not the default
 - [ ] `CASHEL_PUBLIC_API_DOCS` is unset or `false` unless public API docs are intentional
-- [ ] `CASHEL_ALLOW_QUERY_API_KEY=false` after clients have migrated to `X-API-Key`
+- [ ] `CASHEL_ALLOW_QUERY_API_KEY` is unset, and clients use `X-API-Key`
 - [ ] `CASHEL_KEY_FILE` points to a persistent, backed-up location
 - [ ] `CASHEL_SECURE_COOKIES=true` when behind HTTPS
 - [ ] TLS 1.2+ only on the proxy (TLS 1.3 preferred)

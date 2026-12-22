@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 
+from .asa_exposure import show_community
 from .models.findings import make_finding
 
 # Applications Juniper ships as insecure defaults
@@ -640,7 +641,7 @@ def _parse_hierarchical(content: str) -> list[dict]:
 def parse_juniper_config(filepath: str) -> tuple[dict, str | None]:
     """Parse a Juniper SRX config into policies, raw content, and objects."""
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             content = fh.read()
     except OSError as exc:
         return {}, f"Failed to read Juniper config: {exc}"
@@ -977,11 +978,12 @@ def check_system_juniper(content: str) -> list[dict]:
     snmp_community = re.findall(r"set snmp community (\S+)", content)
     if snmp_community:
         for comm in snmp_community:
+            shown = show_community(comm)
             findings.append(
                 _f(
                     "HIGH",
                     "protocol",
-                    f"[HIGH] SNMPv1/v2c community string '{comm}' configured.",
+                    f"[HIGH] SNMPv1/v2c community string '{shown}' configured.",
                     "Migrate to SNMPv3 with authentication and privacy: "
                     "'set snmp v3 usm local-engine user <name> authentication-sha ...' "
                     "and remove all 'set snmp community' statements.",
@@ -989,8 +991,8 @@ def check_system_juniper(content: str) -> list[dict]:
                     title="Juniper SNMPv1/v2c community is configured",
                     evidence=_system_evidence(
                         content, rf"^\s*set snmp community {re.escape(comm)}.*$"
-                    ),
-                    affected_object=f"snmp community {comm}",
+                    ).replace(comm, shown),
+                    affected_object=f"snmp community {shown}",
                     confidence="high",
                     impact="SNMP community strings are shared secrets and do not provide SNMPv3-grade authentication or privacy.",
                     verification=(
@@ -1002,7 +1004,7 @@ def check_system_juniper(content: str) -> list[dict]:
                         "delete snmp community <COMMUNITY>",
                         "set snmp v3 usm local-engine user <USER> authentication-sha <AUTH_KEY>",
                     ],
-                    metadata=_system_metadata("snmp", "community", comm),
+                    metadata=_system_metadata("snmp", "community", shown),
                 )
             )
 
@@ -1083,7 +1085,7 @@ def audit_juniper(filepath: str) -> tuple[list[dict], list[dict]]:
             _f(
                 "HIGH",
                 "parse",
-                f"[HIGH] Parse error: {error}",
+                f"[ERROR] Parse error: {error}",
                 "",
                 id="CASHEL-JUNIPER-PARSE-001",
                 title="Juniper configuration could not be parsed",

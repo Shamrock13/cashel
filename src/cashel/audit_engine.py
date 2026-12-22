@@ -4,9 +4,22 @@ Extracts the vendor-dispatch logic and finding helpers so they can be
 imported without creating circular dependencies.
 """
 
-from ciscoconfparse import CiscoConfParse
+import re
+from collections import Counter
 
-from .models.findings import make_finding
+from ._vendor_helpers import read_config_text
+from .cisco_config import CiscoConfig
+
+from .asa_exposure import (
+    acls_needing_deny,
+    check_management_access,
+    check_open_services,
+    check_snmp_communities,
+    read_problems,
+    unresolved_reference_findings,
+)
+from .asa_rules import ACE_RE, AsaResolver, MalformedEntry, read_ace
+from .models.findings import INCOMPLETE_TAG, incomplete_findings, make_finding
 
 
 # ── Finding helpers ────────────────────────────────────────────────────────────
@@ -75,72 +88,74 @@ def _wrap_compliance(s):
     }
 
 
+_TAG_RE = re.compile(r"\s*\[([A-Z0-9-]+)\]")
+
+
+def _tag(finding) -> str:
+    """The tag a message starts with, such as HIGH or PCI-HIGH.
+
+    Only the start counts. Rule names appear later in the message, and a rule
+    called "PCI-WEB" must not turn its finding into a compliance note.
+    """
+    match = _TAG_RE.match(_finding_msg(finding))
+    return match.group(1) if match else ""
+
+
 def _sort_findings(findings: list) -> list:
     def priority(f):
-        msg = _finding_msg(f)
-        is_comp = any(
-            x in msg for x in ("PCI-", "CIS-", "NIST-", "HIPAA-", "SOC2-", "STIG-")
-        )
-        if "[CRITICAL]" in msg and not is_comp:
-            return 0
-        if "[HIGH]" in msg and not is_comp:
-            return 1
-        if "[MEDIUM]" in msg and not is_comp:
-            return 2
-        if "STIG-CAT-I" in msg:
+        if INCOMPLETE_TAG in _finding_msg(f):
+            return -1
+        tag = _tag(f)
+        if tag in ("CRITICAL", "HIGH", "MEDIUM"):
+            return ("CRITICAL", "HIGH", "MEDIUM").index(tag)
+        if tag == "STIG-CAT-I" or tag.endswith("-HIGH"):
             return 3
-        if "HIGH" in msg and is_comp:
-            return 3
-        if "STIG-CAT-II" in msg:
+        if tag == "STIG-CAT-II" or tag.endswith("-MEDIUM"):
             return 4
-        if "MEDIUM" in msg and is_comp:
-            return 4
-        return 5
+        return 6 if tag == "LOW" else 5
 
     return sorted(findings, key=priority)
 
 
-def _build_summary(findings):
-    def _count(tag):
-        return len([f for f in findings if tag in _finding_msg(f)])
+def audit_problems(findings) -> list[str]:
+    """Reasons an audit is incomplete. Empty when the config was read in full."""
+    return [
+        _finding_msg(f)
+        .split(INCOMPLETE_TAG, 1)[1]
+        .strip()
+        .removeprefix("Audit incomplete: ")
+        for f in findings
+        if INCOMPLETE_TAG in _finding_msg(f)
+    ]
 
-    _comp_tags = ["PCI-", "CIS-", "NIST-", "HIPAA-", "SOC2-", "STIG-"]
-    critical = [
-        f
-        for f in findings
-        if "[CRITICAL]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
-    high = [
-        f
-        for f in findings
-        if "[HIGH]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
-    medium = [
-        f
-        for f in findings
-        if "[MEDIUM]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
-    score = max(0, 100 - len(critical) * 20 - len(high) * 10 - len(medium) * 3)
+
+def _build_summary(findings):
+    counts = Counter(_tag(f) for f in findings)
+    critical, high, medium = counts["CRITICAL"], counts["HIGH"], counts["MEDIUM"]
+    problems = audit_problems(findings)
+    # A failed or partial read says nothing about the rules that were not seen,
+    # so it gets no score instead of a misleading one.
+    score = None if problems else max(0, 100 - critical * 20 - high * 10 - medium * 3)
     return {
-        "critical": len(critical),
-        "high": len(high),
-        "medium": len(medium),
-        "pci_high": _count("PCI-HIGH"),
-        "pci_medium": _count("PCI-MEDIUM"),
-        "cis_high": _count("CIS-HIGH"),
-        "cis_medium": _count("CIS-MEDIUM"),
-        "nist_high": _count("NIST-HIGH"),
-        "nist_medium": _count("NIST-MEDIUM"),
-        "hipaa_high": _count("HIPAA-HIGH"),
-        "hipaa_medium": _count("HIPAA-MEDIUM"),
-        "soc2_high": _count("SOC2-HIGH"),
-        "soc2_medium": _count("SOC2-MEDIUM"),
-        "stig_cat_i": _count("STIG-CAT-I]"),
-        "stig_cat_ii": _count("STIG-CAT-II]"),
-        "stig_cat_iii": _count("STIG-CAT-III]"),
+        "status": "incomplete" if problems else "complete",
+        "incomplete_reasons": problems,
+        "critical": critical,
+        "high": high,
+        "medium": medium,
+        "low": counts["LOW"],
+        "pci_high": counts["PCI-HIGH"],
+        "pci_medium": counts["PCI-MEDIUM"],
+        "cis_high": counts["CIS-HIGH"],
+        "cis_medium": counts["CIS-MEDIUM"],
+        "nist_high": counts["NIST-HIGH"],
+        "nist_medium": counts["NIST-MEDIUM"],
+        "hipaa_high": counts["HIPAA-HIGH"],
+        "hipaa_medium": counts["HIPAA-MEDIUM"],
+        "soc2_high": counts["SOC2-HIGH"],
+        "soc2_medium": counts["SOC2-MEDIUM"],
+        "stig_cat_i": counts["STIG-CAT-I"],
+        "stig_cat_ii": counts["STIG-CAT-II"],
+        "stig_cat_iii": counts["STIG-CAT-III"],
         "total": len(findings),
         "score": score,
     }
@@ -180,7 +195,7 @@ def _normalize_asa_value(value: str) -> str:
 
 
 def _asa_obj_lines(parse):
-    return [obj for obj in parse.ConfigObjs if obj.text and not obj.text[:1].isspace()]
+    return [obj for obj in parse.lines if obj.text and not obj.text[:1].isspace()]
 
 
 def parse_asa_network_objects(parse):
@@ -190,7 +205,9 @@ def parse_asa_network_objects(parse):
         if len(parts) < 3 or parts[:2] != ["object", "network"]:
             continue
         name = parts[2]
-        entry = {
+        # A running config repeats the object header for its nat statement, so a
+        # second block adds to the first instead of replacing it.
+        entry = objects.get(name) or {
             "name": name,
             "type": "unknown",
             "value": name,
@@ -242,6 +259,32 @@ def parse_asa_network_object_groups(parse):
     return groups
 
 
+def _range_end(tokens):
+    """Upper bound of a ``range LOW HIGH`` expression, or None."""
+    return tokens[2] if len(tokens) > 2 and tokens[0].lower() == "range" else None
+
+
+def parse_asa_protocol_groups(parse):
+    """Map protocol object-group names to their raw lines."""
+    groups = {}
+    for obj in _asa_obj_lines(parse):
+        parts = obj.text.strip().split()
+        if len(parts) >= 3 and parts[:2] == ["object-group", "protocol"]:
+            groups[parts[2]] = [obj.text.strip()] + [
+                child.text.strip() for child in obj.children
+            ]
+    return groups
+
+
+def parse_asa_names(parse):
+    """Map ``name 10.0.0.1 WEB`` aliases to their addresses."""
+    names = {}
+    for obj in parse.find_objects(r"^name\s+\S+\s+\S+"):
+        parts = obj.text.split()
+        names[parts[2]] = parts[1]
+    return names
+
+
 def parse_asa_service_objects(parse):
     services = {}
     for obj in _asa_obj_lines(parse):
@@ -274,6 +317,7 @@ def parse_asa_service_objects(parse):
                     if len(tokens) > idx + 2:
                         entry["destination_operator"] = tokens[idx + 1]
                         entry["destination_port"] = tokens[idx + 2]
+                        entry["destination_port_end"] = _range_end(tokens[idx + 1 :])
         services[name] = entry
     return services
 
@@ -306,7 +350,10 @@ def parse_asa_service_object_groups(parse):
                     {"kind": "literal", "tokens": tokens[1:]}
                 )
             elif len(tokens) >= 3 and tokens[0] == "port-object":
-                entry["port_objects"].append({"operator": tokens[1], "port": tokens[2]})
+                port_object = {"operator": tokens[1], "port": tokens[2]}
+                if _range_end(tokens[1:]):
+                    port_object["port_end"] = tokens[3]
+                entry["port_objects"].append(port_object)
         groups[name] = entry
     return groups
 
@@ -317,6 +364,8 @@ def parse_asa_object_context(parse):
         "network_groups": parse_asa_network_object_groups(parse),
         "service_objects": parse_asa_service_objects(parse),
         "service_groups": parse_asa_service_object_groups(parse),
+        "protocol_groups": parse_asa_protocol_groups(parse),
+        "names": parse_asa_names(parse),
     }
 
 
@@ -353,7 +402,7 @@ def expand_asa_addresses(names, objects, groups):
     )
 
 
-def _format_asa_service(protocol, operator=None, port=None):
+def _format_asa_service(protocol, operator=None, port=None, port_end=None):
     proto = (protocol or "ip").lower()
     if _asa_broad_value(proto):
         return "any"
@@ -361,6 +410,11 @@ def _format_asa_service(protocol, operator=None, port=None):
         return proto
     if str(port).lower() in {"any", "*"}:
         return proto
+    op = (operator or "eq").lower()
+    if op == "range" and port_end:
+        return f"{proto}/{port}-{port_end}"
+    if op in {"lt", "gt", "neq"}:
+        return f"{proto}/{op} {port}"
     return f"{proto}/{port}"
 
 
@@ -380,6 +434,7 @@ def expand_asa_service(name, services, service_groups, _seen=None):
                 service.get("protocol"),
                 service.get("destination_operator") or service.get("source_operator"),
                 service.get("destination_port") or service.get("source_port"),
+                service.get("destination_port_end"),
             )
         ]
     if text in service_groups:
@@ -387,7 +442,12 @@ def expand_asa_service(name, services, service_groups, _seen=None):
         expanded = []
         for port_obj in group.get("port_objects", []):
             expanded.append(
-                _format_asa_service(group.get("protocol"), port=port_obj.get("port"))
+                _format_asa_service(
+                    group.get("protocol"),
+                    port_obj.get("operator"),
+                    port_obj.get("port"),
+                    port_obj.get("port_end"),
+                )
             )
         for service_obj in group.get("service_objects", []):
             if service_obj["kind"] == "object":
@@ -397,16 +457,17 @@ def expand_asa_service(name, services, service_groups, _seen=None):
             else:
                 tokens = service_obj.get("tokens", [])
                 proto = tokens[0].lower() if tokens else group.get("protocol")
-                port = None
-                if "destination" in tokens:
-                    idx = tokens.index("destination")
-                    if len(tokens) > idx + 2:
-                        port = tokens[idx + 2]
-                elif "eq" in tokens:
-                    idx = tokens.index("eq")
-                    if len(tokens) > idx + 1:
-                        port = tokens[idx + 1]
-                expanded.append(_format_asa_service(proto, port=port))
+                ports = tokens[1:]
+                if "destination" in ports:
+                    ports = ports[ports.index("destination") + 1 :]
+                elif "source" in ports:
+                    ports = []
+                operator, port = (
+                    (ports[0], ports[1]) if len(ports) > 1 else (None, None)
+                )
+                expanded.append(
+                    _format_asa_service(proto, operator, port, _range_end(ports))
+                )
         for group_name in group.get("group_members", []):
             expanded += expand_asa_service(
                 group_name, services, service_groups, seen.copy()
@@ -423,108 +484,103 @@ def expand_asa_services(names, services, service_groups):
     )
 
 
-def _parse_asa_endpoint(tokens, idx):
-    if idx >= len(tokens):
-        return {"raw": "", "refs": []}, idx
-    token = tokens[idx].lower()
-    if _asa_broad_value(token):
-        return {"raw": "any", "refs": ["any"]}, idx + 1
-    if token in {"object", "object-group"} and idx + 1 < len(tokens):
-        return {"raw": f"{token} {tokens[idx + 1]}", "refs": [tokens[idx + 1]]}, idx + 2
-    if token == "host" and idx + 1 < len(tokens):
-        return {"raw": f"host {tokens[idx + 1]}", "refs": [tokens[idx + 1]]}, idx + 2
-    if idx + 1 < len(tokens):
-        return {
-            "raw": f"{tokens[idx]} {tokens[idx + 1]}",
-            "refs": [f"{tokens[idx]} {tokens[idx + 1]}"],
-        }, idx + 2
-    return {"raw": tokens[idx], "refs": [tokens[idx]]}, idx + 1
+def _asa_endpoint_refs(tokens):
+    head = tokens[0].lower()
+    if _asa_broad_value(head):
+        return "any", ["any"]
+    raw = " ".join(tokens)
+    if head in {"object", "object-group", "host"}:
+        return raw, [tokens[1]]
+    return raw, [raw]
 
 
-def _parse_asa_acl_line(line, context=None):
-    parts = line.strip().split()
-    if len(parts) < 6 or parts[0].lower() != "access-list":
+def _asa_service_refs(protocol, port_tokens, trailing):
+    """Service names to expand for display, from the raw access-list fields."""
+    if port_tokens:
+        head = port_tokens[0].lower()
+        if head in {"object", "object-group"}:
+            return [port_tokens[1]]
+        return [
+            _format_asa_service(protocol, head, port_tokens[1], _range_end(port_tokens))
+        ]
+    if protocol in {"ip", "any"}:
+        return ["any"]
+    if protocol == "icmp" and trailing.split()[:1] not in ([], ["log"], ["inactive"]):
+        return [trailing.split()[0]]
+    return [protocol]
+
+
+def _parse_asa_acl_line(line, context=None, resolver=None):
+    """Parse one access-list entry. Returns None when it cannot be read."""
+    if not ACE_RE.match(line.strip()):
         return None
-    idx = 2
-    if idx < len(parts) and parts[idx].lower() == "line":
-        idx += 2
-    if idx < len(parts) and parts[idx].lower() == "extended":
-        idx += 1
-    if len(parts) <= idx + 1:
-        return None
-    action = parts[idx].lower()
-    protocol = parts[idx + 1].lower()
-    idx += 2
-    service_refs = []
-    if protocol == "object-group" and idx < len(parts):
-        service_refs.append(parts[idx])
-        protocol = f"object-group {parts[idx]}"
-        idx += 1
-    src, idx = _parse_asa_endpoint(parts, idx)
-    dst, idx = _parse_asa_endpoint(parts, idx)
-    service_raw = " ".join(parts[idx:])
-    if service_raw:
-        if (
-            len(parts) > idx
-            and parts[idx].lower() == "object-group"
-            and len(parts) > idx + 1
-        ):
-            service_refs.append(parts[idx + 1])
-        elif (
-            len(parts) > idx and parts[idx].lower() == "object" and len(parts) > idx + 1
-        ):
-            service_refs.append(parts[idx + 1])
-        elif (
-            len(parts) > idx
-            and parts[idx].lower() in {"eq", "lt", "gt", "neq", "range"}
-            and len(parts) > idx + 1
-        ):
-            service_refs.append(f"{protocol}/{parts[idx + 1]}")
-        else:
-            service_refs.append(service_raw)
-    elif protocol in {"tcp", "udp", "icmp"}:
-        service_refs.append(protocol)
-    elif protocol in {"ip", "any"}:
-        service_refs.append("any")
     ctx = context or {}
-    expanded_source = expand_asa_addresses(
-        src["refs"], ctx.get("network_objects", {}), ctx.get("network_groups", {})
+    try:
+        ace = read_ace(line.strip(), resolver or AsaResolver(ctx))
+    except MalformedEntry:
+        return None
+    protocol = " ".join(
+        [ace["protocol_tokens"][0].lower(), *ace["protocol_tokens"][1:]]
     )
-    expanded_destination = expand_asa_addresses(
-        dst["refs"], ctx.get("network_objects", {}), ctx.get("network_groups", {})
-    )
-    expanded_service = expand_asa_services(
-        service_refs, ctx.get("service_objects", {}), ctx.get("service_groups", {})
-    )
-    if protocol.startswith("object-group "):
-        expanded_service = expand_asa_services(
-            [protocol.split(" ", 1)[1]],
-            ctx.get("service_objects", {}),
-            ctx.get("service_groups", {}),
+    raw_source, source_refs = _asa_endpoint_refs(ace["source_tokens"])
+    raw_destination, destination_refs = _asa_endpoint_refs(ace["destination_tokens"])
+    if len(ace["protocol_tokens"]) > 1:
+        service_refs = [ace["protocol_tokens"][1]]
+    else:
+        service_refs = _asa_service_refs(
+            protocol, ace["destination_port_tokens"], ace["trailing"]
         )
+    networks = (ctx.get("network_objects", {}), ctx.get("network_groups", {}))
     return {
-        "acl_name": parts[1],
-        "action": action,
+        "acl_name": ace["acl_name"],
+        "action": ace["action"],
         "protocol": protocol,
-        "raw_source": src["raw"],
-        "raw_destination": dst["raw"],
-        "raw_service": service_raw or protocol,
-        "expanded_source": expanded_source,
-        "expanded_destination": expanded_destination,
-        "expanded_service": expanded_service,
+        "raw_source": raw_source,
+        "raw_source_port": " ".join(ace["source_port_tokens"]),
+        "raw_destination": raw_destination,
+        "raw_service": ace["trailing"] or protocol,
+        "expanded_source": expand_asa_addresses(source_refs, *networks),
+        "expanded_destination": expand_asa_addresses(destination_refs, *networks),
+        "expanded_service": expand_asa_services(
+            service_refs, ctx.get("service_objects", {}), ctx.get("service_groups", {})
+        ),
         "acl_line": line.strip(),
+        "rule": ace["rule"],
     }
 
 
-def _asa_acl_entries(parse, context=None, action=None):
-    entries = []
-    for obj in parse.find_objects(
-        r"^access-list\s+\S+\s+(?:line\s+\d+\s+)?(?:extended\s+)?(?:permit|deny)"
-    ):
-        parsed = _parse_asa_acl_line(obj.text, context)
-        if parsed and (action is None or parsed["action"] == action):
+def _asa_acl_read(parse):
+    """Read every access-list entry once per parsed config.
+
+    Returns (entries, unreadable_lines).
+    """
+    if parse.acl_read is not None:
+        return parse.acl_read
+    context = parse_asa_object_context(parse)
+    resolver = AsaResolver(context)
+    entries, unreadable = [], []
+    for obj in parse.lines:
+        if not ACE_RE.match(obj.text):
+            continue
+        parsed = _parse_asa_acl_line(obj.text, context, resolver)
+        if parsed:
             entries.append(parsed)
-    return entries
+        else:
+            unreadable.append(obj.text.strip())
+    parse.acl_read = (entries, unreadable)
+    return entries, unreadable
+
+
+def _asa_acl_entries(parse, action=None):
+    """Access-list entries that are in force. Inactive entries are left out."""
+    return [
+        entry
+        for entry in _asa_acl_read(parse)[0]
+        if entry["rule"].enabled and (action is None or entry["action"] == action)
+    ]
+
+
+_PROTO_REFS = {"object", "object-group"}
 
 
 def _asa_metadata(entry, extra=None):
@@ -534,6 +590,7 @@ def _asa_metadata(entry, extra=None):
         "action": entry["action"],
         "protocol": entry["protocol"],
         "raw_source": entry["raw_source"],
+        "raw_source_port": entry["raw_source_port"],
         "raw_destination": entry["raw_destination"],
         "raw_service": entry["raw_service"],
         "expanded_source": entry["expanded_source"],
@@ -545,19 +602,36 @@ def _asa_metadata(entry, extra=None):
     return metadata
 
 
-def _asa_scope_is_any(values):
-    return any(_asa_broad_value(value) for value in values)
+def _asa_is_ip_any_any(entry):
+    return entry["rule"].service.all and entry["rule"].any_to_any
+
+
+def _asa_is_icmp_any_any(entry):
+    return "icmp" in entry["rule"].service.protocols and entry["rule"].any_to_any
+
+
+def _asa_allows_telnet(entry):
+    """Telnet specifically. Rules opening every TCP port are reported as such."""
+    service = entry["rule"].service
+    return service.allows("tcp", 23) and not service.is_full("tcp")
+
+
+def _asa_duplicate_key(entry):
+    return (
+        entry["acl_name"].lower(),
+        entry["action"],
+        tuple(v.lower() for v in entry["expanded_source"]),
+        entry["raw_source_port"].lower(),
+        tuple(v.lower() for v in entry["expanded_destination"]),
+        entry["protocol"] if entry["protocol"].split()[0] not in _PROTO_REFS else "",
+        tuple(v.lower() for v in entry["expanded_service"]),
+    )
 
 
 def _check_any_any(parse):
-    context = parse_asa_object_context(parse)
     findings = []
-    for entry in _asa_acl_entries(parse, context, action="permit"):
-        if not (
-            entry["protocol"] in {"ip", "any"}
-            and _asa_scope_is_any(entry["expanded_source"])
-            and _asa_scope_is_any(entry["expanded_destination"])
-        ):
+    for entry in _asa_acl_entries(parse, action="permit"):
+        if not _asa_is_ip_any_any(entry):
             continue
         findings.append(
             _f(
@@ -587,10 +661,9 @@ def _check_any_any(parse):
 
 
 def _check_missing_logging(parse):
-    context = parse_asa_object_context(parse)
     findings = []
-    for entry in _asa_acl_entries(parse, context, action="permit"):
-        if "log" in entry["acl_line"]:
+    for entry in _asa_acl_entries(parse, action="permit"):
+        if entry["rule"].logged:
             continue
         findings.append(
             _f(
@@ -617,46 +690,48 @@ def _check_missing_logging(parse):
 
 
 def _check_deny_all(parse):
-    context = parse_asa_object_context(parse)
-    for entry in _asa_acl_entries(parse, context, action="deny"):
-        if (
-            entry["protocol"] in {"ip", "any"}
-            and _asa_scope_is_any(entry["expanded_source"])
-            and _asa_scope_is_any(entry["expanded_destination"])
-        ):
-            return []
-    if parse.find_objects(r"access-list.*deny ip any any"):
-        return []
-    return [
-        _f(
-            "HIGH",
-            "hygiene",
-            "[HIGH] No explicit deny-all rule found at end of ACL",
-            "Add an explicit 'access-list <name> deny ip any any log' at the end of each ACL. "
-            "Relying on implicit deny produces no log entries and is not auditable.",
-            id="CASHEL-ASA-HYGIENE-001",
-            vendor="asa",
-            title="Explicit deny-all ACL rule missing",
-            evidence=None,
-            affected_object="ACL termination",
-            rule_name="explicit deny-all",
-            confidence="medium",
-            impact="Traffic denied by the implicit rule may not produce auditable deny logs.",
-            verification="Confirm each ACL terminates with an explicit deny ip any any log entry, then re-run the audit.",
-            rollback="Remove the added explicit deny entry if it creates unexpected logging or policy behavior.",
-            suggested_commands=["access-list <ACL_NAME> deny ip any any log"],
-            metadata={
-                "acl": "",
-                "action": "deny",
-                "protocol": "ip",
-                "raw_rule": "",
-                "source": "any",
-                "destination": "any",
-                "service": "any",
-                "scope": "global ACL posture",
-            },
-        )
-    ]
+    entries = _asa_acl_entries(parse)
+    if entries:
+        return [_missing_deny_all(name) for name in acls_needing_deny(parse, entries)]
+    return [_missing_deny_all()]
+
+
+def _missing_deny_all(acl_name=""):
+    where = f" of ACL '{acl_name}'" if acl_name else " of ACL"
+    return _f(
+        "HIGH",
+        "hygiene",
+        f"[HIGH] No explicit deny-all rule found at end{where}",
+        "Add an explicit 'access-list <name> deny ip any any log' at the end of each ACL. "
+        "Relying on implicit deny produces no log entries and is not auditable.",
+        id="CASHEL-ASA-HYGIENE-001",
+        vendor="asa",
+        title="Explicit deny-all ACL rule missing",
+        evidence=None,
+        affected_object=acl_name or "ACL termination",
+        rule_name=acl_name or "explicit deny-all",
+        confidence="medium",
+        impact="Traffic denied by the implicit rule may not produce auditable deny logs.",
+        verification="Confirm each ACL terminates with an explicit deny ip any any log entry, then re-run the audit.",
+        rollback="Remove the added explicit deny entry if it creates unexpected logging or policy behavior.",
+        suggested_commands=[
+            f"access-list {acl_name or '<ACL_NAME>'} extended deny ip any any log"
+        ],
+        metadata={
+            "acl": acl_name,
+            "action": "deny",
+            "protocol": "ip",
+            "raw_rule": "",
+            "source": "any",
+            "destination": "any",
+            "service": "any",
+            "scope": "single ACL" if acl_name else "global ACL posture",
+        },
+    )
+
+
+# "telnet timeout 5" is in every ASA config and grants no access.
+TELNET_ACCESS_RE = r"^telnet\s+(?!timeout\b)"
 
 
 def _asa_telnet_metadata(line: str) -> dict:
@@ -678,15 +753,8 @@ def _asa_telnet_metadata(line: str) -> dict:
 
 def _check_redundant_rules(parse):
     findings, seen = [], {}
-    context = parse_asa_object_context(parse)
-    for entry in _asa_acl_entries(parse, context, action="permit"):
-        key = (
-            entry["acl_name"].lower(),
-            entry["action"],
-            tuple(v.lower() for v in entry["expanded_source"]),
-            tuple(v.lower() for v in entry["expanded_destination"]),
-            tuple(v.lower() for v in entry["expanded_service"]),
-        )
+    for entry in _asa_acl_entries(parse, action="permit"):
+        key = _asa_duplicate_key(entry)
         if key in seen:
             findings.append(
                 _f(
@@ -750,14 +818,10 @@ def _check_telnet_asa(parse):
             suggested_commands=[f"no {r.text.strip()}"],
             metadata=_asa_telnet_metadata(r.text.strip()),
         )
-        for r in parse.find_objects(r"^telnet\s")
+        for r in parse.find_objects(TELNET_ACCESS_RE)
     ]
-    context = parse_asa_object_context(parse)
-    for entry in _asa_acl_entries(parse, context, action="permit"):
-        if not any(
-            service.lower() in {"tcp/23", "telnet"}
-            for service in entry["expanded_service"]
-        ):
+    for entry in _asa_acl_entries(parse, action="permit"):
+        if not _asa_allows_telnet(entry):
             continue
         findings.append(
             _f(
@@ -783,14 +847,9 @@ def _check_telnet_asa(parse):
 
 
 def _check_icmp_any_asa(parse):
-    context = parse_asa_object_context(parse)
     findings = []
-    for entry in _asa_acl_entries(parse, context, action="permit"):
-        if not (
-            entry["protocol"] == "icmp"
-            and _asa_scope_is_any(entry["expanded_source"])
-            and _asa_scope_is_any(entry["expanded_destination"])
-        ):
+    for entry in _asa_acl_entries(parse, action="permit"):
+        if not _asa_is_icmp_any_any(entry):
             continue
         findings.append(
             _f(
@@ -819,8 +878,17 @@ def _check_icmp_any_asa(parse):
     return findings
 
 
+def _asa_coverage_findings(parse, vendor, metadata):
+    """Report anything that kept the config from being read in full."""
+    entries, unreadable = _asa_acl_read(parse)
+    active = [entry for entry in entries if entry["rule"].enabled]
+    return incomplete_findings(
+        read_problems(parse, unreadable), vendor
+    ) + unresolved_reference_findings(active, vendor, metadata)
+
+
 def _audit_asa(filepath):
-    parse = CiscoConfParse(filepath, ignore_blank_lines=False)
+    parse = CiscoConfig(filepath)
     findings = (
         _check_any_any(parse)
         + _check_missing_logging(parse)
@@ -828,6 +896,10 @@ def _audit_asa(filepath):
         + _check_redundant_rules(parse)
         + _check_telnet_asa(parse)
         + _check_icmp_any_asa(parse)
+        + check_open_services(_asa_acl_entries(parse), "asa", _asa_metadata)
+        + check_management_access(parse, "asa")
+        + check_snmp_communities(parse, "asa")
+        + _asa_coverage_findings(parse, "asa", _asa_metadata)
     )
     return findings, parse
 
@@ -835,11 +907,29 @@ def _audit_asa(filepath):
 # ── Vendor dispatch ────────────────────────────────────────────────────────────
 
 
-def run_vendor_audit(vendor: str, temp_path: str):
+def run_vendor_audit(vendor: str, temp_path: str, content: str | None = None):
+    """Audit a config and flag any read that was not complete.
+
+    Pass *content* when the caller has already read the file.
+
+    Returns (findings, parse_obj_or_None, extra_data_or_None).
+    """
+    from .read_quality import read_problems as other_read_problems
+
+    findings, parse, extra_data = _dispatch_vendor_audit(vendor, temp_path)
+    if not audit_problems(findings):
+        if content is None:
+            content = read_config_text(temp_path)
+        problems = other_read_problems(vendor, content, extra_data)
+        findings = incomplete_findings(problems, vendor) + findings
+    return findings, parse, extra_data
+
+
+def _dispatch_vendor_audit(vendor: str, temp_path: str):
     """
     Run the appropriate auditor for the given vendor.
     Returns (findings, parse_obj_or_None, extra_data_or_None).
-    parse_obj is set for ASA/FTD (CiscoConfParse).
+    parse_obj is set for ASA/FTD (CiscoConfig).
     extra_data is set for Fortinet/pfSense (list of policy dicts).
 
     Rule quality checks (shadow detection) are appended to findings automatically
@@ -964,7 +1054,7 @@ def run_compliance_checks(
         # Compliance checks need both raw content and parsed policies;
         # extra_data from run_vendor_audit is the policies list.
         try:
-            with open(temp_path) as _fh:
+            with open(temp_path, encoding="utf-8", errors="replace") as _fh:
                 _content = _fh.read()
         except OSError:
             _content = ""
@@ -990,7 +1080,9 @@ def run_compliance_checks(
         }
     elif vendor == "paloalto":
         # extra_data is the rules list already parsed by run_vendor_audit — no re-parse needed
-        rules = extra_data or []
+        from .paloalto import compliance_view as pa_compliance_view
+
+        rules = pa_compliance_view(extra_data)
         fn_map = {
             "cis": (check_cis_compliance_pa, rules),
             "hipaa": (check_hipaa_compliance_pa, rules),
@@ -1000,6 +1092,9 @@ def run_compliance_checks(
             "stig": (check_stig_compliance_pa, rules),
         }
     elif vendor == "fortinet":
+        from .fortinet import compliance_view as forti_compliance_view
+
+        extra_data = forti_compliance_view(extra_data)
         fn_map = {
             "cis": (check_cis_compliance_forti, extra_data),
             "hipaa": (check_hipaa_compliance_forti, extra_data),

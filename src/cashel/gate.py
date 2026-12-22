@@ -10,6 +10,7 @@ timestamp) so a verdict can be reproduced bit-for-bit from the same input.
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,32 +60,116 @@ def config_provenance(path: str | Path) -> dict:
     }
 
 
-def finding_key(finding) -> str:
-    """Stable identity for a finding, used for baseline comparison.
+# Metadata that names the policy a rule belongs to. Two rules with the same name
+# in different scopes are different rules.
+_SCOPE_KEYS = (
+    "policy_scope",
+    "vdom",
+    "acl_name",
+    "from_zone",
+    "to_zone",
+    "nsg_name",
+    "group_id",
+    "table",
+    "chain",
+)
 
-    Prefers the stable finding ID plus its subject; falls back to the
-    message text (matches archive.compare_entries semantics).
+_LEADING_TAG_RE = re.compile(r"^\s*\[[A-Z0-9-]+\]\s*")
+# Older archives hold SNMP communities that findings now redact. Leaving the
+# value out keeps an unchanged one from looking like a new finding.
+_COMMUNITY_RE = re.compile(
+    r"(snmp-server community (?:[08] )?|snmp community |community (?:string )?')[^\s']+"
+)
+
+
+def _message_key(finding) -> str:
+    message = finding.get("message") if isinstance(finding, dict) else finding
+    return _COMMUNITY_RE.sub(r"\1", _LEADING_TAG_RE.sub("", str(message or "")))
+
+
+def _rule_key(finding: dict) -> str:
+    metadata = finding.get("metadata") or {}
+    line = metadata.get("acl_line")
+    if line:
+        # Line numbers and logging can change without the rule changing.
+        line = re.sub(r"\s+line\s+\d+", "", str(line), flags=re.IGNORECASE)
+        return re.sub(r"\s+log(?:\s.*)?$", "", line, flags=re.IGNORECASE)
+    for key in ("rule_id", "rule_name", "affected_object"):
+        if finding.get(key):
+            return _COMMUNITY_RE.sub(r"\1", str(finding[key]))
+    return _message_key(finding)
+
+
+def finding_key(finding) -> str:
+    """Stable identity for a finding: check ID, policy scope, and rule.
+
+    Severity is left out on purpose, so a finding that gets worse keeps its
+    identity and can be reported as an escalation.
     """
-    if isinstance(finding, dict):
-        fid = finding.get("id")
-        if fid:
-            subject = finding.get("rule_name") or finding.get("affected_object") or ""
-            return (
-                f"{fid}|{subject}" if subject else f"{fid}|{finding.get('message', '')}"
-            )
-        return str(finding.get("message") or "")
-    return str(finding)
+    if isinstance(finding, dict) and finding.get("id"):
+        metadata = finding.get("metadata") or {}
+        scope = [f"{k}={metadata[k]}" for k in _SCOPE_KEYS if metadata.get(k)]
+        return "|".join([str(finding["id"]), *scope, _rule_key(finding)])
+    return _message_key(finding)
+
+
+def compare_findings(current: list, baseline: list) -> dict:
+    """Compare two audits of the same device.
+
+    Returns ``new``, ``resolved``, ``escalated`` and ``deescalated``. The last
+    two hold ``{"finding", "from", "to"}`` records. Archives written before full
+    findings were stored hold plain strings, so those are matched by message.
+    """
+    legacy = any(not isinstance(f, dict) for f in [*current, *baseline])
+    key = _message_key if legacy else finding_key
+
+    def rank(finding) -> int:
+        return SEVERITY_ORDER[finding_severity(finding)]
+
+    def group(findings) -> dict[str, list]:
+        grouped: dict[str, list] = {}
+        for finding in findings:
+            grouped.setdefault(key(finding), []).append(finding)
+        for items in grouped.values():
+            items.sort(key=rank, reverse=True)
+        return grouped
+
+    before, after = group(baseline), group(current)
+    result: dict[str, list] = {
+        "new": [],
+        "resolved": [],
+        "escalated": [],
+        "deescalated": [],
+    }
+    for name, items in after.items():
+        old = before.get(name, [])
+        result["new"] += items[len(old) :]
+        for now, was in zip(items, old):
+            if rank(now) != rank(was):
+                bucket = "escalated" if rank(now) > rank(was) else "deescalated"
+                result[bucket].append(
+                    {
+                        "finding": now,
+                        "from": finding_severity(was),
+                        "to": finding_severity(now),
+                    }
+                )
+    for name, items in before.items():
+        result["resolved"] += items[len(after.get(name, [])) :]
+    return result
+
+
+def crossed(change: dict, threshold: int) -> bool:
+    """True when an escalation moved from below a severity threshold to it."""
+    return SEVERITY_ORDER[change["from"]] < threshold <= SEVERITY_ORDER[change["to"]]
 
 
 def split_against_baseline(
     findings: list, baseline_findings: list
 ) -> tuple[list, list]:
     """Return (new_findings, resolved_findings) versus a baseline audit."""
-    current_keys = {finding_key(f) for f in findings}
-    baseline_keys = {finding_key(f) for f in baseline_findings}
-    new = [f for f in findings if finding_key(f) not in baseline_keys]
-    resolved = [f for f in baseline_findings if finding_key(f) not in current_keys]
-    return new, resolved
+    changes = compare_findings(findings, baseline_findings)
+    return changes["new"], changes["resolved"]
 
 
 def evaluate_gate(
@@ -93,6 +178,7 @@ def evaluate_gate(
     fail_on: str = "high",
     min_score: int | None = None,
     baseline_findings: list | None = None,
+    fail_on_escalation: bool = False,
 ) -> dict:
     """Evaluate findings against a gate policy.
 
@@ -102,7 +188,9 @@ def evaluate_gate(
 
     With baseline_findings, the severity threshold applies only to findings
     NEW versus the baseline (regression gating for brownfield configs);
-    min_score still applies to the full current audit.
+    min_score still applies to the full current audit. Known findings that got
+    worse are always reported; fail_on_escalation also fails the gate when one
+    rises from below the threshold to it.
     """
     fail_on = fail_on.strip().lower()
     if fail_on not in SEVERITY_ORDER or fail_on == "info":
@@ -116,7 +204,8 @@ def evaluate_gate(
     for f in findings:
         counts[finding_severity(f)] += 1
 
-    score = _build_summary(findings)["score"]
+    summary = _build_summary(findings)
+    score = summary["score"]
     threshold = SEVERITY_ORDER[fail_on]
     violations = []
     baseline = None
@@ -126,7 +215,9 @@ def evaluate_gate(
         rule = "fail_on"
         phrasing = "finding(s)"
     else:
-        new, resolved = split_against_baseline(findings, baseline_findings)
+        changes = compare_findings(findings, baseline_findings)
+        new, resolved = changes["new"], changes["resolved"]
+        escalated = changes["escalated"]
         gated = new
         rule = "fail_on_new"
         phrasing = "NEW finding(s) vs baseline"
@@ -135,7 +226,20 @@ def evaluate_gate(
             "resolved_count": len(resolved),
             "new_findings": new,
             "resolved_findings": resolved,
+            "escalated_count": len(escalated),
+            "escalated_findings": escalated,
         }
+        crossings = [c for c in escalated if crossed(c, threshold)]
+        if fail_on_escalation and crossings:
+            violations.append(
+                {
+                    "rule": "fail_on_escalation",
+                    "message": (
+                        f"{len(crossings)} known finding(s) rose to "
+                        f"{fail_on.upper()} severity or above"
+                    ),
+                }
+            )
 
     tripped: dict[str, int] = {}
     for f in gated:
@@ -156,7 +260,15 @@ def evaluate_gate(
                 ),
             }
         )
-    if min_score is not None and score < min_score:
+    if summary["incomplete_reasons"]:
+        # A partial read cannot prove a config is safe, so it never passes.
+        violations.append(
+            {
+                "rule": "audit_incomplete",
+                "message": "; ".join(summary["incomplete_reasons"]),
+            }
+        )
+    if min_score is not None and score is not None and score < min_score:
         violations.append(
             {
                 "rule": "min_score",
@@ -166,10 +278,15 @@ def evaluate_gate(
 
     result = {
         "passed": not violations,
+        "status": summary["status"],
         "score": score,
         "counts": counts,
         "violations": violations,
-        "policy": {"fail_on": fail_on, "min_score": min_score},
+        "policy": {
+            "fail_on": fail_on,
+            "min_score": min_score,
+            "fail_on_escalation": fail_on_escalation,
+        },
     }
     if baseline is not None:
         result["baseline"] = baseline

@@ -78,7 +78,7 @@ Live SSH one-time credentials should not be stored. Scheduled SSH credentials ar
 Recommendations:
 
 - Prefer least-privilege read-only device accounts.
-- Use strict SSH host-key policy in production.
+- Keep the default host-key policy, which pins each device on first use, or use strict to allow only keys you added yourself.
 - Set command timeouts.
 - Limit scheduled audit concurrency.
 - Rotate credentials and remove old schedules.
@@ -97,6 +97,10 @@ Cashel uses Flask-WTF CSRF protections for browser workflows and rate limiting o
 ## XML Parsing Safety
 
 XML inputs use safe parsing patterns and CI checks prevent use of unsafe `xml.etree` imports under `src/cashel`. Keep using `defusedxml` for untrusted XML configs.
+
+## Advisory Downloads
+
+Cashel downloads public CVE and CISA data from `github.com`, `codeload.github.com` and `raw.githubusercontent.com`. It sends no config, version or device data. Set `CASHEL_ADVISORY_REFRESH=0` to turn this off. See [advisories.md](advisories.md).
 
 ## Webhooks and Syslog
 

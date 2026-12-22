@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter
-from ciscoconfparse import CiscoConfParse
+from .cisco_config import CiscoConfig
 from .paloalto import parse_paloalto
 from .fortinet import parse_fortinet
 from .pfsense import parse_pfsense
@@ -21,8 +21,8 @@ def _sig_asa(text):
 
 
 def diff_asa(path_a, path_b):
-    pa = CiscoConfParse(path_a, ignore_blank_lines=False)
-    pb = CiscoConfParse(path_b, ignore_blank_lines=False)
+    pa = CiscoConfig(path_a)
+    pb = CiscoConfig(path_b)
     lines_a = [r.text for r in pa.find_objects(r"access-list")]
     lines_b = [r.text for r in pb.find_objects(r"access-list")]
 

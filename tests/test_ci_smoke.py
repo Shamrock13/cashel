@@ -11,6 +11,7 @@ import pytest
 
 import cashel.db as db_mod
 from cashel import user_store as us
+from cashel.settings import save_settings
 from cashel.export import to_csv, to_json, to_sarif
 from cashel.remediation import generate_plan
 from cashel.reporter import generate_report, write_report_sidecar
@@ -63,6 +64,7 @@ def ci_client(tmp_path, monkeypatch):
     web_mod.app.config["RATELIMIT_ENABLED"] = False
     client = web_mod.app.test_client()
     us.create_user("ciadmin", "supersecretpass1", "admin")
+    save_settings({"auth_enabled": False})
 
     try:
         yield client
@@ -107,7 +109,7 @@ def test_flask_app_starts_and_serves_health(ci_client):
     assert "uptime_seconds" in data
 
 
-def test_demo_homepage_uses_versioned_assets_and_hides_license_ui(monkeypatch):
+def test_demo_homepage_uses_versioned_assets(monkeypatch):
     import cashel.runtime as runtime_mod
     import cashel.web as web_mod
 
@@ -125,17 +127,7 @@ def test_demo_homepage_uses_versioned_assets_and_hides_license_ui(monkeypatch):
     assert "Live Demo" in body
     assert "/static/style.css?v=" in body
     assert "/static/favicon.svg?v=" in body
-    assert "licenseChip" not in body
     assert 'data-tab="settings"' not in body
-    assert "click to activate a license" not in body
-    assert "Buy a license" not in body
-
-
-def test_license_routes_are_removed(ci_client):
-    assert ci_client.get("/license/status").status_code == 404
-    resp = ci_client.post("/license/activate", data={"key": "CSL-TEST"})
-    assert resp.status_code == 404
-    assert ci_client.post("/license/deactivate").status_code == 404
 
 
 def test_single_file_audit_smoke(ci_client):
@@ -149,12 +141,11 @@ def test_single_file_audit_smoke(ci_client):
     assert data["enriched_findings"]
 
 
-def test_single_file_compliance_runs_without_legacy_access_state(ci_client):
+def test_single_file_compliance_smoke(ci_client):
     resp = _post_single_audit(ci_client, compliance="pci")
 
     assert resp.status_code == 200
     data = resp.get_json()
-    assert "license_warning" not in data
     assert any(
         finding.get("category") == "compliance"
         for finding in data["enriched_findings"]
@@ -298,6 +289,7 @@ def test_scheduled_compliance_runs_without_legacy_access_state(tmp_path, monkeyp
         },
     )
     monkeypatch.setattr(schedule_mod, "get_password", lambda _id: "secret")
+    monkeypatch.setattr(schedule_mod, "get_enable_password", lambda _id: "")
     monkeypatch.setattr(
         schedule_mod,
         "record_run",
@@ -328,7 +320,9 @@ def test_scheduled_compliance_runs_without_legacy_access_state(tmp_path, monkeyp
     scheduler_mod._run_scheduled_audit("sched-1")
 
     assert recorded_runs == [("sched-1", "ok", None)]
-    assert any("PCI" in finding for finding in saved_findings)
+    assert any("PCI" in finding["message"] for finding in saved_findings)
+    # Evidence is kept, so manual and scheduled audits compare like for like.
+    assert any(finding.get("evidence") for finding in saved_findings)
 
 
 def test_remediation_pdf_generation_smoke(ci_client):

@@ -35,6 +35,7 @@ def write_report_sidecar(
     summary=None,
     report_id: str | None = None,
     generated_at: str | None = None,
+    advisories: dict | None = None,
 ) -> str:
     """Persist metadata used by the HTML report viewer next to the PDF."""
     generated = generated_at or datetime.now(timezone.utc).isoformat()
@@ -47,6 +48,7 @@ def write_report_sidecar(
         "summary": summary or {},
         "findings": findings or [],
         "generated_at": generated,
+        "advisories": advisories,
     }
     path = report_sidecar_path(output_path)
     with open(path, "w", encoding="utf-8") as fh:
@@ -223,6 +225,7 @@ def build_audit_report_context(
     report_id: str | None = None,
     generated_at: str | None = None,
     fallback: bool = False,
+    advisories: dict | None = None,
 ) -> dict[str, Any]:
     rows = finding_rows(findings)
     generated_date, generated_time = _fmt_generated(generated_at)
@@ -240,11 +243,18 @@ def build_audit_report_context(
         "generated_time": generated_time,
         "findings": rows,
         "tool_version": TOOL_VERSION,
+        "advisories": advisories,
     }
 
 
 def generate_report(
-    findings, filename, vendor, compliance=None, output_path="report.pdf", summary=None
+    findings,
+    filename,
+    vendor,
+    compliance=None,
+    output_path="report.pdf",
+    summary=None,
+    advisories=None,
 ):
     """Generate a modern HTML-rendered audit report PDF."""
     context = build_audit_report_context(
@@ -255,6 +265,7 @@ def generate_report(
         summary=summary,
         pdf_filename=os.path.basename(output_path),
         report_id=os.path.splitext(os.path.basename(output_path))[0],
+        advisories=advisories,
     )
     return render_template_to_pdf("audit_report_pdf.html", output_path, report=context)
 

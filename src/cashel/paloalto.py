@@ -1,12 +1,27 @@
 # defusedxml prevents XXE (XML External Entity) injection attacks when parsing
 # user-supplied firewall configs.  Drop-in replacement for ElementTree.
+import copy
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from defusedxml import ElementTree as ET
 
-from .models.findings import make_finding
+from .models.findings import incomplete_findings, make_finding
+from .models.rules import (
+    AddressScope,
+    NormalizedRule,
+    ServiceScope,
+    parse_port_list,
+)
 
-_RULE_CONTEXT: dict[int, dict[str, Any]] = {}
+# Object definitions for each parsed rule element. Weak keys let a finished audit
+# be freed, and stop a later rule from inheriting objects through a reused id().
+_RULE_CONTEXT: WeakKeyDictionary[Any, dict[str, Any]] = WeakKeyDictionary()
+_BUILTIN_SERVICES = {
+    "service-http": ServiceScope.of("tcp", ((80, 80), (8080, 8080))),
+    "service-https": ServiceScope.of("tcp", ((443, 443),)),
+}
+_DENY_ACTIONS = {"deny", "drop", "reset-client", "reset-server", "reset-both"}
 _BROAD_VALUES = {"any", "all", "*"}
 
 
@@ -90,7 +105,14 @@ def _profile_group(rule):
 
 
 def _rule_context(rule):
-    return _RULE_CONTEXT.get(id(rule), {})
+    return _RULE_CONTEXT.get(rule, {})
+
+
+def rule_container(rule):
+    """The vsys or device group a rule is evaluated in."""
+    scope = _rule_context(rule).get("policy_scope", "")
+    parts = [p for p in scope.split("/") if p not in {"pre-rulebase", "post-rulebase"}]
+    return "/".join(parts)
 
 
 def _rule_scope(rule):
@@ -130,6 +152,7 @@ def _rule_metadata(rule):
     profile = rule.find(".//profile-setting")
     return {
         "rule_name": _rule_name(rule),
+        "policy_scope": _rule_context(rule).get("policy_scope", ""),
         "source_zones": _members(rule, ".//from/member"),
         "destination_zones": _members(rule, ".//to/member"),
         "source_addresses": _members(rule, ".//source/member"),
@@ -354,9 +377,43 @@ def parse_paloalto_config(filepath):
         "service_groups": _parse_service_groups(root),
         "application_groups": _parse_application_groups(root),
     }
+    # The rules themselves stay out of the shared context: a value that referred
+    # back to its own key would never be freed.
+    context = {key: value for key, value in config.items() if key != "rules"}
+    scopes = _rule_scopes(root)
     for rule in config["rules"]:
-        _RULE_CONTEXT[id(rule)] = config
+        _RULE_CONTEXT[rule] = {**context, "policy_scope": scopes.get(rule, "")}
+    config["problems"] = _read_problems(root)
     return config, None
+
+
+def _rule_scopes(root):
+    """Map each rule to its vsys or device group, and pre or post rulebase."""
+    scopes = {}
+
+    def walk(node, path):
+        for child in node:
+            here = path
+            if node.tag in {"vsys", "device-group"} and child.tag == "entry":
+                here = [*path, child.get("name", "")]
+            elif child.tag in {"pre-rulebase", "post-rulebase"}:
+                here = [*path, child.tag]
+            if node.tag == "rules" and child.tag == "entry":
+                scopes[child] = "/".join(path)
+            else:
+                walk(child, here)
+
+    walk(root, [])
+    return scopes
+
+
+def _read_problems(root):
+    """Reasons this XML cannot be a complete security policy export."""
+    if root.tag == "response" and root.get("status") == "error":
+        return ["the file is an API error response, not a configuration"]
+    if root.find(".//security/rules") is None and root.tag != "rules":
+        return ["no security rulebase was found in this file"]
+    return []
 
 
 def parse_paloalto(filepath):
@@ -371,16 +428,125 @@ def _is_broad(values):
     return "any" in values
 
 
+def _address_scope(name, context, seen=frozenset()):
+    text = (name or "").strip()
+    if text.lower() in _BROAD_VALUES:
+        return AddressScope.any()
+    if text in seen:
+        return AddressScope()
+    seen = seen | {text}
+    groups, objects = (
+        context.get("address_groups", {}),
+        context.get("address_objects", {}),
+    )
+    if text in groups:
+        if groups[text].get("dynamic"):
+            return AddressScope.unknown(f"@dynamic group {text}")
+        return AddressScope.union(
+            _address_scope(m, context, seen) for m in groups[text].get("members", [])
+        )
+    if text in objects:
+        obj = objects[text]
+        if obj.get("fqdn"):
+            return AddressScope.unknown(f"@fqdn {text}")
+        text = (obj.get("ip-netmask") or obj.get("ip-range") or "").strip()
+    start, dash, end = text.partition("-")
+    scope = AddressScope.range(start, end) if dash else AddressScope.network(text)
+    return scope or AddressScope.unknown(name)
+
+
+def _service_scope(name, context, seen=frozenset()):
+    text = (name or "").strip()
+    if text.lower() in _BROAD_VALUES:
+        return ServiceScope.any()
+    if text == "application-default":
+        return ServiceScope.unknown("@application-default")
+    if text in seen:
+        return ServiceScope()
+    seen = seen | {text}
+    groups = context.get("service_groups", {})
+    if text in groups:
+        return ServiceScope.union(
+            _service_scope(m, context, seen) for m in groups[text].get("members", [])
+        )
+    service = context.get("service_objects", {}).get(text)
+    if service:
+        ranges = parse_port_list(service.get("port", ""))
+        if ranges and service.get("protocol"):
+            return ServiceScope.of(service["protocol"], ranges)
+        return ServiceScope.unknown(name)
+    return _BUILTIN_SERVICES.get(text) or ServiceScope.unknown(name)
+
+
+def normalize_rule(rule):
+    """Translate a security rule element into a NormalizedRule."""
+    context = _rule_context(rule)
+
+    def side(path, negate):
+        scope = AddressScope.union(
+            _address_scope(m, context) for m in _members(rule, path)
+        )
+        return scope.negate() if rule.findtext(negate) == "yes" else scope
+
+    return NormalizedRule(
+        vendor="paloalto",
+        policy="security",
+        name=_rule_name(rule),
+        action="deny" if rule.findtext(".//action") in _DENY_ACTIONS else "allow",
+        source=side(".//source/member", "negate-source"),
+        destination=side(".//destination/member", "negate-destination"),
+        service=ServiceScope.union(
+            _service_scope(m, context) for m in _members(rule, ".//service/member")
+        ),
+        enabled=rule.findtext(".//disabled") != "yes",
+        logged="yes" in (rule.findtext(".//log-end"), rule.findtext(".//log-start")),
+        source_zones=tuple(_members(rule, ".//from/member")),
+        destination_zones=tuple(_members(rule, ".//to/member")),
+    )
+
+
+def _enabled(rules):
+    return [rule for rule in rules if rule.findtext(".//disabled") != "yes"]
+
+
+def compliance_view(rules):
+    """Rules rewritten so the compliance checks see what each rule matches.
+
+    Disabled rules are dropped, broad addresses are spelled "any", negated ones
+    are not, and every blocking action is spelled "deny".
+    """
+    view = []
+    for rule in _enabled(rules or []):
+        normalized = normalize_rule(rule)
+        twin = copy.deepcopy(rule)
+        for tag, scope in (
+            ("source", normalized.source),
+            ("destination", normalized.destination),
+        ):
+            node = twin.find(f".//{tag}")
+            if node is None:
+                continue
+            members = node.findall("member")
+            broad = [m for m in members if _normalize_broad(m.text) == "any"]
+            if scope.is_broad and not broad and members:
+                members[0].text = "any"
+            elif not scope.is_broad:
+                for member in broad:
+                    node.remove(member)
+        action = twin.find(".//action")
+        if action is not None and action.text in _DENY_ACTIONS:
+            action.text = "deny"
+        view.append(twin)
+    return view
+
+
 def check_any_any_pa(rules):
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
-        scope = _rule_scope(rule)
-        src = scope["expanded_source_addresses"]
-        dst = scope["expanded_destination_addresses"]
         action = rule.findtext(".//action")
 
-        if action == "allow" and _is_broad(src) and _is_broad(dst):
+        if action == "allow" and normalize_rule(rule).any_to_any:
             findings.append(
                 _f(
                     "HIGH",
@@ -413,7 +579,7 @@ def check_any_any_pa(rules):
 
 def check_missing_logging_pa(rules):
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         log_end = rule.findtext(".//log-end")
         log_start = rule.findtext(".//log-start")
@@ -446,12 +612,17 @@ def check_missing_logging_pa(rules):
 
 
 def check_deny_all_pa(rules):
-    for rule in rules:
-        scope = _rule_scope(rule)
-        src = scope["expanded_source_addresses"]
-        dst = scope["expanded_destination_addresses"]
-        action = rule.findtext(".//action")
-        if action == "deny" and _is_broad(src) and _is_broad(dst):
+    for rule in _enabled(rules):
+        normalized = normalize_rule(rule)
+        # Unset applications or services put no limit on the deny.
+        applications = _members(rule, ".//application/member")
+        services = _members(rule, ".//service/member")
+        if (
+            normalized.action == "deny"
+            and normalized.any_to_any
+            and (not applications or _is_broad(applications))
+            and (not services or normalized.service.all)
+        ):
             return []
     return [
         _f(
@@ -487,7 +658,7 @@ def check_deny_all_pa(rules):
 def check_redundant_rules_pa(rules):
     findings = []
     seen = {}
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         scope = _rule_scope(rule)
         src = tuple(scope["expanded_source_addresses"])
@@ -496,7 +667,18 @@ def check_redundant_rules_pa(rules):
         svc = tuple(scope["expanded_services"])
         action = rule.findtext(".//action")
 
-        sig = (src, dst, app, svc, action)
+        sig = (
+            rule_container(rule),
+            src,
+            dst,
+            app,
+            svc,
+            action,
+            tuple(sorted(_members(rule, ".//from/member"))),
+            tuple(sorted(_members(rule, ".//to/member"))),
+            rule.findtext("negate-source") == "yes",
+            rule.findtext("negate-destination") == "yes",
+        )
         if sig in seen:
             findings.append(
                 _f(
@@ -531,7 +713,7 @@ def check_redundant_rules_pa(rules):
 def check_any_application_pa(rules):
     """Flag allow rules that permit any application."""
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         action = rule.findtext(".//action")
         apps = _rule_scope(rule)["expanded_applications"]
@@ -562,11 +744,11 @@ def check_any_application_pa(rules):
 def check_any_service_pa(rules):
     """Flag allow rules that permit any service."""
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         action = rule.findtext(".//action")
-        services = _rule_scope(rule)["expanded_services"]
-        if action == "allow" and _is_broad(services):
+        service = normalize_rule(rule).service
+        if action == "allow" and (service.all or service.is_full("tcp")):
             findings.append(
                 _f(
                     "MEDIUM",
@@ -593,7 +775,7 @@ def check_any_service_pa(rules):
 def check_no_security_profile_pa(rules):
     """Flag allow rules with no security profile (AV/IPS/URL filtering) attached."""
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         action = rule.findtext(".//action")
         if action != "allow":
@@ -629,7 +811,7 @@ def check_no_security_profile_pa(rules):
 def check_missing_description_pa(rules):
     """Flag allow rules with no description."""
     findings = []
-    for rule in rules:
+    for rule in _enabled(rules):
         name = _rule_name(rule)
         action = rule.findtext(".//action")
         desc = (rule.findtext(".//description") or "").strip()
@@ -657,9 +839,43 @@ def check_missing_description_pa(rules):
     return findings
 
 
+def check_undefined_names_pa(rules):
+    """One low finding when allow rules use names the config never defines."""
+    affected = []
+    for rule in _enabled(rules):
+        normalized = normalize_rule(rule)
+        names = [n for n in normalized.unresolved if not n.startswith("@")]
+        if normalized.action == "allow" and names:
+            affected.append((rule, names))
+    if not affected:
+        return []
+    names = list(dict.fromkeys(n for _, found in affected for n in found))
+    shown = ", ".join(names[:5]) + (" and others" if len(names) > 5 else "")
+    first = affected[0][0]
+    return [
+        _f(
+            "LOW",
+            "coverage",
+            f"[LOW] {len(affected)} allow rule(s) use names this config does not define: {shown}",
+            "Audit a full configuration export, including shared and Panorama objects, so every "
+            "object can be checked. Until then, treat these rules as not fully reviewed.",
+            id="CASHEL-PA-COVERAGE-001",
+            title="Rules refer to undefined objects",
+            evidence=_rule_evidence(first),
+            affected_object="object definitions",
+            rule_name="undefined objects",
+            confidence="high",
+            impact="A rule that uses an undefined object may be broader than the audit can show.",
+            verification="Re-run the audit on a full configuration export.",
+            rollback="Nothing to roll back. This finding does not call for a device change.",
+            metadata={**_rule_metadata(first), "undefined_names": names[:50]},
+        )
+    ]
+
+
 def audit_paloalto(filepath):
     """Return (findings, rules). rules is the parsed rule list for reuse in compliance checks."""
-    rules, error = parse_paloalto(filepath)
+    config, error = parse_paloalto_config(filepath)
     if error:
         return [
             _f(
@@ -677,7 +893,8 @@ def audit_paloalto(filepath):
             )
         ], []
 
-    findings = []
+    rules = config["rules"]
+    findings = incomplete_findings(config["problems"], "paloalto")
     findings += check_any_any_pa(rules)
     findings += check_missing_logging_pa(rules)
     findings += check_deny_all_pa(rules)
@@ -686,4 +903,5 @@ def audit_paloalto(filepath):
     findings += check_any_service_pa(rules)
     findings += check_no_security_profile_pa(rules)
     findings += check_missing_description_pa(rules)
+    findings += check_undefined_names_pa(rules)
     return findings, rules

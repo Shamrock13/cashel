@@ -6,6 +6,33 @@ prefix (CIS-HIGH, PCI-MEDIUM, NIST-HIGH, HIPAA-HIGH, etc.).
 Vendors covered: Cisco ASA, Cisco FTD, Palo Alto, Fortinet, pfSense, Juniper SRX.
 """
 
+import re
+
+from .asa_exposure import acls_needing_deny, show_community, snmp_line
+from .audit_engine import TELNET_ACCESS_RE, _asa_acl_entries
+
+# ══════════════════════════════════════ CISCO ACCESS-LIST HELPERS ══
+
+
+def _permits(parse):
+    """Permit rules in force, as NormalizedRule objects."""
+    return [entry["rule"] for entry in _asa_acl_entries(parse, action="permit")]
+
+
+def _any_any_permits(parse):
+    return [rule for rule in _permits(parse) if rule.any_to_any]
+
+
+def _open_icmp(parse):
+    return [r for r in _any_any_permits(parse) if "icmp" in r.service.protocols]
+
+
+def _missing_deny_all(parse):
+    """True when a traffic-filtering ACL, or the config, has no deny-all."""
+    entries = _asa_acl_entries(parse)
+    return not entries or bool(acls_needing_deny(parse, entries))
+
+
 # ══════════════════════════════════════════════════════════════ CISCO ASA ══
 
 
@@ -14,21 +41,21 @@ def check_cis_compliance(parse):
     findings = []
 
     # CIS 1 — Explicit deny-all at end of ACL
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[CIS-HIGH] CIS Control 1: No default deny-all rule found")
 
     # CIS 2 — No any/any permit rules (least privilege)
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[CIS-HIGH] CIS Control 2: {len(any_any)} any/any permit rule(s) violate least privilege"
         )
 
     # CIS 3 — All permit rules must have logging
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[CIS-MEDIUM] CIS Control 3: Permit rule missing logging: {rule.text.strip()}"
+                f"[CIS-MEDIUM] CIS Control 3: Permit rule missing logging: {rule.raw}"
             )
 
     # CIS 4 — SSH must be locked to version 2
@@ -44,11 +71,11 @@ def check_cis_compliance(parse):
     # CIS 5 — SNMPv1/v2c community strings must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community string in use: {r.text.strip()} — migrate to SNMPv3"
+            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community string in use: {snmp_line(r.text)} — migrate to SNMPv3"
         )
 
     # CIS 6 — Telnet management access must be disabled
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[CIS-HIGH] CIS Control 6: Telnet management access is configured — disable and use SSH"
         )
@@ -81,7 +108,7 @@ def check_cis_compliance(parse):
         )
 
     # CIS 11 — Unrestricted ICMP from any source
-    if parse.find_objects(r"access-list.*permit icmp any any"):
+    if _open_icmp(parse):
         findings.append(
             "[CIS-MEDIUM] CIS Control 11: Unrestricted ICMP (any/any) permitted — restrict ICMP to necessary types and sources"
         )
@@ -94,25 +121,25 @@ def check_pci_compliance(parse):
     findings = []
 
     # PCI Req 1.3 — No any/any rules (direct routes to cardholder data prohibited)
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[PCI-HIGH] PCI Req 1.3: {len(any_any)} any/any rule(s) found — direct routes to cardholder data prohibited"
         )
 
     # PCI Req 10.2 — All permit rules must log (audit trail)
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[PCI-MEDIUM] PCI Req 10.2: Permit rule missing logging: {rule.text.strip()}"
+                f"[PCI-MEDIUM] PCI Req 10.2: Permit rule missing logging: {rule.raw}"
             )
 
     # PCI Req 1.2 — Explicit deny all must exist
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[PCI-HIGH] PCI Req 1.2: No explicit deny-all rule found")
 
     # PCI Req 2.2.3 — Insecure protocols (Telnet) must be disabled
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[PCI-HIGH] PCI Req 2.2.3: Telnet management access configured — Telnet is an insecure protocol prohibited by PCI-DSS"
         )
@@ -120,7 +147,7 @@ def check_pci_compliance(parse):
     # PCI Req 2.2 — SNMPv1/v2c must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c community string in use: {r.text.strip()} — PCI-DSS requires SNMPv3"
+            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c community string in use: {snmp_line(r.text)} — PCI-DSS requires SNMPv3"
         )
 
     # PCI Req 10.5 — Syslog server must be configured (log protection)
@@ -144,7 +171,7 @@ def check_pci_compliance(parse):
         )
 
     # PCI Req 1.1 — Unrestricted ICMP
-    if parse.find_objects(r"access-list.*permit icmp any any"):
+    if _open_icmp(parse):
         findings.append(
             "[PCI-MEDIUM] PCI Req 1.1: Unrestricted ICMP (any/any) permitted — restrict to necessary types to limit network exposure"
         )
@@ -157,27 +184,27 @@ def check_nist_compliance(parse):
     findings = []
 
     # NIST AC-6 — Least privilege: no any/any
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[NIST-HIGH] NIST AC-6: {len(any_any)} any/any permit rule(s) violate least privilege principle"
         )
 
     # NIST AU-2 — Audit events: logging required on permit rules
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[NIST-MEDIUM] NIST AU-2: Permit rule missing audit logging: {rule.text.strip()}"
+                f"[NIST-MEDIUM] NIST AU-2: Permit rule missing audit logging: {rule.raw}"
             )
 
     # NIST SC-7 — Boundary protection: deny-all must exist
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[NIST-HIGH] NIST SC-7: No boundary protection deny-all rule found"
         )
 
     # NIST SC-8 — Transmission confidentiality: no Telnet
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[NIST-HIGH] NIST SC-8: Telnet configured — NIST SC-8 requires encrypted management channels; use SSH"
         )
@@ -191,7 +218,7 @@ def check_nist_compliance(parse):
     # NIST IA-3 — Device authentication: SNMPv3 required
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c community string in use — NIST requires authenticated SNMPv3: {r.text.strip()}"
+            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c community string in use — NIST requires authenticated SNMPv3: {snmp_line(r.text)}"
         )
 
     # NIST CM-7 — Least functionality: SSH version lock
@@ -229,21 +256,21 @@ def check_cis_compliance_ftd(parse):
     findings = []
 
     # CIS 1 — Explicit deny-all
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[CIS-HIGH] CIS Control 1: No default deny-all ACL rule found")
 
     # CIS 2 — No any/any permit
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[CIS-HIGH] CIS Control 2: {len(any_any)} any/any permit rule(s) violate least privilege"
         )
 
     # CIS 3 — All permit rules must log
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[CIS-MEDIUM] CIS Control 3: Permit rule missing logging: {rule.text.strip()}"
+                f"[CIS-MEDIUM] CIS Control 3: Permit rule missing logging: {rule.raw}"
             )
 
     # CIS 4 — Threat detection must be enabled
@@ -273,11 +300,11 @@ def check_cis_compliance_ftd(parse):
     # CIS 7 — SNMPv1/v2c must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[CIS-HIGH] CIS Control 7: SNMPv1/v2c community string configured — migrate to SNMPv3: {r.text.strip()}"
+            f"[CIS-HIGH] CIS Control 7: SNMPv1/v2c community string configured — migrate to SNMPv3: {snmp_line(r.text)}"
         )
 
     # CIS 8 — No Telnet
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[CIS-HIGH] CIS Control 8: Telnet management access configured — disable and use SSH"
         )
@@ -302,25 +329,25 @@ def check_pci_compliance_ftd(parse):
     findings = []
 
     # PCI 1.3 — No any/any
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[PCI-HIGH] PCI Req 1.3: {len(any_any)} any/any rule(s) — direct routes to cardholder data prohibited"
         )
 
     # PCI 10.2 — Logging on permit rules
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[PCI-MEDIUM] PCI Req 10.2: Permit rule missing logging: {rule.text.strip()}"
+                f"[PCI-MEDIUM] PCI Req 10.2: Permit rule missing logging: {rule.raw}"
             )
 
     # PCI 1.2 — Explicit deny all
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[PCI-HIGH] PCI Req 1.2: No explicit deny-all rule found")
 
     # PCI 2.2.3 — Telnet prohibited
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[PCI-HIGH] PCI Req 2.2.3: Telnet management configured — prohibited by PCI-DSS"
         )
@@ -334,7 +361,7 @@ def check_pci_compliance_ftd(parse):
     # PCI 2.2 — SNMP
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c in use: {r.text.strip()} — PCI-DSS requires SNMPv3"
+            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c in use: {snmp_line(r.text)} — PCI-DSS requires SNMPv3"
         )
 
     # PCI 6.4 — IPS must be deployed
@@ -359,27 +386,27 @@ def check_nist_compliance_ftd(parse):
     findings = []
 
     # NIST AC-6 — Least privilege
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[NIST-HIGH] NIST AC-6: {len(any_any)} any/any rule(s) violate least privilege"
         )
 
     # NIST AU-2 — Audit logging
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[NIST-MEDIUM] NIST AU-2: Permit rule missing audit logging: {rule.text.strip()}"
+                f"[NIST-MEDIUM] NIST AU-2: Permit rule missing audit logging: {rule.raw}"
             )
 
     # NIST SC-7 — Boundary protection
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[NIST-HIGH] NIST SC-7: No boundary protection deny-all rule found"
         )
 
     # NIST SC-8 — No Telnet
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[NIST-HIGH] NIST SC-8: Telnet configured — use encrypted SSH management per NIST SC-8"
         )
@@ -401,7 +428,7 @@ def check_nist_compliance_ftd(parse):
     # NIST IA-3 — SNMPv3 for device authentication
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c in use — NIST requires authenticated SNMPv3: {r.text.strip()}"
+            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c in use — NIST requires authenticated SNMPv3: {snmp_line(r.text)}"
         )
 
     # NIST AU-8 — NTP
@@ -909,27 +936,27 @@ def check_hipaa_compliance(parse):
     findings = []
 
     # §164.312(a)(1) — Access control: no any/any permit
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[HIPAA-HIGH] HIPAA §164.312(a)(1): {len(any_any)} any/any permit rule(s) violate access control"
         )
 
     # §164.312(b) — Audit controls: all permit rules must log
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[HIPAA-MEDIUM] HIPAA §164.312(b): Permit rule missing audit logging: {rule.text.strip()}"
+                f"[HIPAA-MEDIUM] HIPAA §164.312(b): Permit rule missing audit logging: {rule.raw}"
             )
 
     # §164.308(a)(1)(ii)(A) — Risk analysis: no explicit deny-all
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[HIPAA-HIGH] HIPAA §164.308(a)(1)(ii)(A): No explicit deny-all rule — boundary risk not addressed"
         )
 
     # §164.312(e)(1) — Transmission security: Telnet in use
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[HIPAA-HIGH] HIPAA §164.312(e)(1): Telnet transmits ePHI in cleartext — disable and enforce SSH"
         )
@@ -966,27 +993,27 @@ def check_hipaa_compliance_ftd(parse):
     findings = []
 
     # §164.312(a)(1) — Access control: any/any permit
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[HIPAA-HIGH] HIPAA §164.312(a)(1): {len(any_any)} any/any permit rule(s) violate access control"
         )
 
     # §164.312(b) — Audit controls: logging
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[HIPAA-MEDIUM] HIPAA §164.312(b): Permit rule missing audit logging: {rule.text.strip()}"
+                f"[HIPAA-MEDIUM] HIPAA §164.312(b): Permit rule missing audit logging: {rule.raw}"
             )
 
     # §164.308(a)(1)(ii)(A) — Risk analysis: deny-all
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[HIPAA-HIGH] HIPAA §164.308(a)(1)(ii)(A): No explicit deny-all rule — boundary risk not mitigated"
         )
 
     # §164.312(e)(1) — Transmission security: Telnet
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[HIPAA-HIGH] HIPAA §164.312(e)(1): Telnet configured — ePHI transmission in cleartext"
         )
@@ -1018,10 +1045,10 @@ def check_hipaa_compliance_pa(rules):
 
     for rule in rules:
         name = rule.get("name", "unnamed")
-        src = rule.get("from", [])
-        dst = rule.get("to", [])
-        act = rule.get("action", "")
-        log = rule.get("log-end", "no")
+        src = [s.text for s in rule.findall(".//source/member")]
+        dst = [d.text for d in rule.findall(".//destination/member")]
+        act = rule.findtext(".//action")
+        log = rule.findtext(".//log-end")
 
         # §164.312(a)(1) — Access control: any/any permit
         if act == "allow" and "any" in src and "any" in dst:
@@ -1036,8 +1063,11 @@ def check_hipaa_compliance_pa(rules):
             )
 
         # §164.308(a)(5)(ii)(B) — Malware: security profiles
-        profiles = rule.get("profile-setting", {})
-        has_profiles = bool(profiles.get("profiles") or profiles.get("group"))
+        profiles = rule.find(".//profile-setting")
+        has_profiles = profiles is not None and (
+            profiles.find(".//profiles") is not None
+            or profiles.find(".//group") is not None
+        )
         if act == "allow" and not has_profiles:
             findings.append(
                 f"[HIPAA-MEDIUM] HIPAA §164.308(a)(5)(ii)(B): Rule '{name}' has no security profile — AV/IPS protection for ePHI not applied"
@@ -1045,9 +1075,9 @@ def check_hipaa_compliance_pa(rules):
 
     # §164.308(a)(1)(ii)(A) — Risk analysis: no deny-all
     has_deny_all = any(
-        r.get("action") == "deny"
-        and "any" in r.get("from", [])
-        and "any" in r.get("to", [])
+        r.findtext(".//action") == "deny"
+        and "any" in [s.text for s in r.findall(".//source/member")]
+        and "any" in [d.text for d in r.findall(".//destination/member")]
         for r in rules
     )
     if not has_deny_all:
@@ -1218,7 +1248,7 @@ def check_cis_compliance_juniper(data: dict) -> list:
     # CIS 5 — SNMPv1/v2c community strings
     for comm in re.findall(r"set snmp community (\S+)", content):
         findings.append(
-            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community '{comm}' — migrate to SNMPv3"
+            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community '{show_community(comm)}' — migrate to SNMPv3"
         )
 
     # CIS 6 — NTP configured
@@ -1411,29 +1441,29 @@ def check_soc2_compliance(parse):
     findings = []
 
     # CC6.6 — No any/any permit rules
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[SOC2-HIGH] CC6.6: {len(any_any)} any/any permit rule(s) — no access restriction enforced"
         )
 
     # CC6.1 — Explicit deny-all required
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[SOC2-HIGH] CC6.1: No explicit deny-all rule — default-deny posture not documented"
         )
 
     # CC6.7 — No cleartext management (Telnet)
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[SOC2-HIGH] CC6.7: Telnet management enabled — credentials transmitted in cleartext"
         )
 
     # CC7.2 — All permit rules must log
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[SOC2-MEDIUM] CC7.2: Permit rule missing logging: {rule.text.strip()}"
+                f"[SOC2-MEDIUM] CC7.2: Permit rule missing logging: {rule.raw}"
             )
 
     # CC7.2 — Remote syslog for centralised audit trail
@@ -1449,7 +1479,7 @@ def check_soc2_compliance(parse):
         if len(r.text.split()) >= 2
     }
     for acl in acl_names:
-        if not parse.find_objects(rf"access-list {acl} remark"):
+        if not parse.find_objects(rf"access-list {re.escape(acl)} remark"):
             findings.append(
                 f"[SOC2-MEDIUM] CC8.1: ACL '{acl}' has no remark/description — change management requires documentation"
             )
@@ -1464,21 +1494,21 @@ def check_soc2_compliance_ftd(parse):
     """SOC 2 Trust Services Criteria checks for Cisco FTD."""
     findings = []
 
-    if parse.find_objects(r"access-list.*permit.*any any"):
+    if _any_any_permits(parse):
         findings.append(
             "[SOC2-HIGH] CC6.6: Any/any permit rule(s) found — access restriction not enforced"
         )
 
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[SOC2-HIGH] CC6.1: No explicit deny-all rule")
 
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append("[SOC2-HIGH] CC6.7: Telnet management access configured")
 
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[SOC2-MEDIUM] CC7.2: Permit rule missing logging: {rule.text.strip()}"
+                f"[SOC2-MEDIUM] CC7.2: Permit rule missing logging: {rule.raw}"
             )
 
     if not parse.find_objects(r"^logging host"):
@@ -1706,13 +1736,13 @@ def check_stig_compliance(parse):
     findings = []
 
     # CAT I — Telnet management must not be used (ASA STIG V-239945)
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[STIG-CAT-I] V-239945: Telnet management is enabled — must be disabled, use SSH only"
         )
 
     # CAT I — No any/any permit (ASA STIG V-239952)
-    any_any = parse.find_objects(r"access-list.*permit.*any any")
+    any_any = _any_any_permits(parse)
     if any_any:
         findings.append(
             f"[STIG-CAT-I] V-239952: {len(any_any)} any/any permit rule(s) — traffic must be restricted to least privilege"
@@ -1721,7 +1751,7 @@ def check_stig_compliance(parse):
     # CAT I — SNMPv1/v2c community strings (ASA STIG V-239962)
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[STIG-CAT-I] V-239962: SNMPv1/v2c community '{r.text.split()[2]}' must be replaced with SNMPv3"
+            f"[STIG-CAT-I] V-239962: SNMPv1/v2c community '{show_community(r.text.split()[2])}' must be replaced with SNMPv3"
         )
 
     # CAT II — SSH must be limited to version 2 (ASA STIG V-239946)
@@ -1748,10 +1778,10 @@ def check_stig_compliance(parse):
         findings.append("[STIG-CAT-II] V-239973: Logging not explicitly enabled")
 
     # CAT II — All permit rules must log (ASA STIG V-239975)
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[STIG-CAT-II] V-239975: Permit rule missing log keyword: {rule.text.strip()}"
+                f"[STIG-CAT-II] V-239975: Permit rule missing log keyword: {rule.raw}"
             )
 
     # CAT II — HTTP management must be disabled or restricted (ASA STIG V-239948)
@@ -1762,7 +1792,7 @@ def check_stig_compliance(parse):
             )
 
     # CAT II — Explicit deny-all (ASA STIG V-239954)
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append(
             "[STIG-CAT-II] V-239954: No explicit deny-all rule — implicit deny produces no audit log entry"
         )
@@ -1787,12 +1817,12 @@ def check_stig_compliance_ftd(parse):
     """DISA STIG checks for Cisco FTD (based on FTD STIG V1R2+)."""
     findings = []
 
-    if parse.find_objects(r"^telnet\s"):
+    if parse.find_objects(TELNET_ACCESS_RE):
         findings.append(
             "[STIG-CAT-I] FTD-STIG: Telnet management enabled — must use SSH"
         )
 
-    if parse.find_objects(r"access-list.*permit.*any any"):
+    if _any_any_permits(parse):
         findings.append(
             "[STIG-CAT-I] FTD-STIG: Any/any permit rule violates least-privilege requirement"
         )
@@ -1811,13 +1841,13 @@ def check_stig_compliance_ftd(parse):
     if not parse.find_objects(r"^logging host"):
         findings.append("[STIG-CAT-II] FTD-STIG: No remote syslog host configured")
 
-    for rule in parse.find_objects(r"access-list.*permit"):
-        if "log" not in rule.text:
+    for rule in _permits(parse):
+        if not rule.logged:
             findings.append(
-                f"[STIG-CAT-II] FTD-STIG: Permit rule missing log keyword: {rule.text.strip()}"
+                f"[STIG-CAT-II] FTD-STIG: Permit rule missing log keyword: {rule.raw}"
             )
 
-    if not parse.find_objects(r"access-list.*deny ip any any"):
+    if _missing_deny_all(parse):
         findings.append("[STIG-CAT-II] FTD-STIG: No explicit deny-all rule")
 
     if not parse.find_objects(r"^banner (login|motd)"):
@@ -1966,7 +1996,7 @@ def check_stig_compliance_juniper(data: dict) -> list:
     # CAT I — SNMPv1/v2c community strings (SRX STIG V-66019)
     for comm in re.findall(r"set snmp community (\S+)", content):
         findings.append(
-            f"[STIG-CAT-I] V-66019: SNMPv1/v2c community '{comm}' — must migrate to SNMPv3"
+            f"[STIG-CAT-I] V-66019: SNMPv1/v2c community '{show_community(comm)}' — must migrate to SNMPv3"
         )
 
     # CAT I — any/any/any permit (SRX STIG V-65981)

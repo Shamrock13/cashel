@@ -3,16 +3,19 @@
 import json
 import os
 import uuid
+import zlib
 from datetime import datetime
 
 from .db import get_conn
-from .gate import config_provenance
+from .gate import compare_findings, config_provenance
 
 
 # ── Persistence ───────────────────────────────────────────────────────────────
 
 
-def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
+def save_audit(
+    filename, vendor, findings, summary, config_path=None, tag=None, advisories=None
+):
     """
     Save an audit result to the archive.
     Returns (entry_id, entry_dict).
@@ -45,8 +48,9 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
         conn.execute(
             """
             INSERT INTO audits (id, filename, vendor, timestamp, fingerprint,
-                                summary, findings, tag, version, provenance)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                summary, findings, tag, version, provenance,
+                                advisories)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry_id,
@@ -59,6 +63,7 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
                 tag or None,
                 version,
                 json.dumps(provenance),
+                _pack(advisories),
             ),
         )
 
@@ -73,6 +78,7 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
         "tag": tag or None,
         "version": version,
         "provenance": provenance,
+        "advisories": advisories,
     }
 
     from cashel import webhooks
@@ -105,23 +111,41 @@ def latest_entry_for_tag(tag, vendor):
     if not tag:
         return None
     conn = get_conn()
-    row = conn.execute(
+    rows = conn.execute(
         """
         SELECT * FROM audits WHERE tag=? AND vendor=?
-        ORDER BY timestamp DESC, version DESC LIMIT 1
+        ORDER BY timestamp DESC, version DESC
         """,
         (tag, vendor),
-    ).fetchone()
-    if row is None:
-        return None
-    return _row_to_dict(row)
+    )
+    for row in rows:
+        entry = _row_to_dict(row)
+        # An incomplete audit is missing findings, so it is not a fair baseline.
+        if (entry.get("summary") or {}).get("status") != "incomplete":
+            return entry
+    return None
+
+
+def latest_audit_at():
+    """Timestamp of the newest archived audit, or None."""
+    row = get_conn().execute("SELECT MAX(timestamp) AS ts FROM audits").fetchone()
+    return row["ts"]
 
 
 def list_archive():
     """Return all archived entries sorted newest-first."""
     conn = get_conn()
     rows = conn.execute("SELECT * FROM audits ORDER BY timestamp DESC").fetchall()
-    return [_row_to_dict(row) for row in rows]
+    return [_without_advisory_items(_row_to_dict(row)) for row in rows]
+
+
+def set_advisories(entry_id, advisories):
+    """Store the advisory result of an audit whose version was not known."""
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE audits SET advisories=? WHERE id=?", (_pack(advisories), entry_id)
+        )
 
 
 def get_entry(entry_id):
@@ -157,6 +181,7 @@ def compare_entries(id_a, id_b):
       delta                  – {high, medium, total}  (positive = more issues)
       new_findings           – issues in B not in A
       resolved_findings      – issues in A not in B
+      escalated_findings     – issues in both that are more severe in B
       improved               – bool (total delta < 0)
     """
     entry_a = get_entry(id_a)
@@ -172,13 +197,12 @@ def compare_entries(id_a, id_b):
 
     s_a, s_b = entry_a["summary"], entry_b["summary"]
 
-    def _finding_key(finding):
+    changes = compare_findings(entry_b.get("findings", []), entry_a.get("findings", []))
+
+    def _message(finding):
         if isinstance(finding, dict):
             return finding.get("message") or json.dumps(finding, sort_keys=True)
         return str(finding)
-
-    set_a = {_finding_key(f) for f in entry_a.get("findings", [])}
-    set_b = {_finding_key(f) for f in entry_b.get("findings", [])}
 
     return {
         "entry_a": entry_a,
@@ -188,8 +212,12 @@ def compare_entries(id_a, id_b):
             "medium": s_b.get("medium", 0) - s_a.get("medium", 0),
             "total": s_b.get("total", 0) - s_a.get("total", 0),
         },
-        "new_findings": sorted(set_b - set_a),
-        "resolved_findings": sorted(set_a - set_b),
+        "new_findings": sorted(_message(f) for f in changes["new"]),
+        "resolved_findings": sorted(_message(f) for f in changes["resolved"]),
+        "escalated_findings": sorted(
+            f"{_message(c['finding'])} (was {c['from'].upper()})"
+            for c in changes["escalated"]
+        ),
         "improved": s_b.get("total", 0) < s_a.get("total", 0),
     }, None
 
@@ -197,9 +225,25 @@ def compare_entries(id_a, id_b):
 # ── Internal helpers ───────────────────────────────────────────────────────────
 
 
+def _pack(advisories) -> bytes | None:
+    return zlib.compress(json.dumps(advisories).encode()) if advisories else None
+
+
+def _without_advisory_items(entry: dict) -> dict:
+    """Lists show only the outcome counts. One result can hold 200 records."""
+    advisories = entry["advisories"]
+    if advisories:
+        entry["advisories"] = {
+            k: advisories.get(k) for k in ("status", "product", "version", "counts")
+        }
+    return entry
+
+
 def _row_to_dict(row) -> dict:
     d = dict(row)
     d["summary"] = json.loads(d["summary"]) if d.get("summary") else {}
     d["findings"] = json.loads(d["findings"]) if d.get("findings") else []
     d["provenance"] = json.loads(d["provenance"]) if d.get("provenance") else {}
+    packed = d.get("advisories")
+    d["advisories"] = json.loads(zlib.decompress(packed)) if packed else None
     return d

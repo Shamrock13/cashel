@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 # Valid metric keys and their source paths in the audit summary dict.
 # Severity counts are top-level keys; compliance metrics live under summary["compliance"][fw]["score"].
 _SEVERITY_METRICS = {"critical", "high", "medium", "low", "total"}
-_COMPLIANCE_METRICS = {"pci", "cis", "nist", "hipaa", "soc2", "stig"}
-VALID_METRICS = _SEVERITY_METRICS | _COMPLIANCE_METRICS | {"score"}
+COMPLIANCE_METRICS = {"pci", "cis", "nist", "hipaa", "soc2", "stig"}
+VALID_METRICS = _SEVERITY_METRICS | COMPLIANCE_METRICS | {"score"}
 VALID_OPERATORS = {"lt", "gte"}
 
 # Sentinel for manual/API-triggered audits (not from a schedule).
@@ -311,7 +311,7 @@ def _extract_metric(summary: dict, metric: str) -> float | None:
     if metric in _SEVERITY_METRICS:
         v = summary.get(metric)
         return float(v) if v is not None else None
-    if metric in _COMPLIANCE_METRICS:
+    if metric in COMPLIANCE_METRICS:
         compliance = summary.get("compliance") or {}
         fw_data = compliance.get(metric) or {}
         v = fw_data.get("score")
@@ -422,9 +422,14 @@ def _dispatch_alert(
     )
 
 
+def _score_label(summary: dict) -> str:
+    score = summary.get("score")
+    return "none, audit incomplete" if score is None else f"{score}/100"
+
+
 def _build_subject(hostname: str | None, summary: dict) -> str:
     host = hostname or "unknown"
-    score = summary.get("score", "?")
+    score = _score_label(summary)
     return f"[Cashel Alert] Audit threshold breach — {host} (score: {score})"
 
 
@@ -437,11 +442,11 @@ def _build_body(
     import os
 
     host = hostname or "unknown"
-    score = summary.get("score", "?")
+    score = _score_label(summary)
     ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC")
     lines = [
         f"Audit threshold breach detected for: {host}",
-        f"Audit ID: {audit_id or 'n/a'} | Score: {score}/100 | {ts}",
+        f"Audit ID: {audit_id or 'n/a'} | Score: {score} | {ts}",
         "",
         "Breached thresholds:",
     ]
@@ -479,8 +484,8 @@ def _send_alert_slack(
         return
 
     host = hostname or "unknown"
-    score = summary.get("score", "?")
-    lines = [f":warning: *Cashel threshold breach* — {host} (score: {score}/100)", ""]
+    score = _score_label(summary)
+    lines = [f":warning: *Cashel threshold breach* — {host} (score: {score})", ""]
     for m in breached_metrics:
         op_str = "<" if m["operator"] == "lt" else ">="
         lines.append(
@@ -518,7 +523,7 @@ def _send_alert_teams(
         return
 
     host = hostname or "unknown"
-    score = summary.get("score", "?")
+    score = _score_label(summary)
     facts = []
     for m in breached_metrics:
         op_str = "<" if m["operator"] == "lt" else ">="
@@ -536,7 +541,7 @@ def _send_alert_teams(
         "sections": [
             {
                 "activityTitle": "**Cashel Firewall Auditor — Threshold Breach**",
-                "activitySubtitle": f"{host} | Score: {score}/100",
+                "activitySubtitle": f"{host} | Score: {score}",
                 "facts": facts,
             }
         ],

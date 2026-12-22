@@ -5,19 +5,30 @@ All responses use the envelope: {"ok": bool, "data": ..., "error": str|null}
 """
 
 import os
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
 from cashel.extensions import limiter, csrf
-from cashel._vendor_helpers import ALL_VENDORS, detect_vendor, extract_hostname
+from cashel.advisories import store as advisory_store
+from cashel.advisories.assess import (
+    assess_config,
+    clean_entered,
+    recheck_entry,
+)
+from cashel.advisories.errors import AdvisoryError, VersionError
+from cashel._vendor_helpers import (
+    ALL_VENDORS,
+    extract_hostname,
+    read_config_text,
+    resolve_vendor,
+)
 from cashel._helpers import (
     _err,
     _make_temp_path,
     _MAX_FILE_BYTES,
     MAX_FILE_LIMIT_MESSAGE,
+    _require_role,
 )
-from cashel.ftd import is_ftd_config
 from cashel.archive import save_audit, get_entry, list_archive
 from cashel.audit_engine import (
     _findings_to_strings,
@@ -44,6 +55,7 @@ def _api_err(message, status=400):
 
 @api_bp.route("/audit", methods=["POST"])
 @limiter.limit("30/minute")
+@_require_role("admin", "auditor")
 def api_audit():
     """Audit a firewall config file and return findings with a security score.
     ---
@@ -79,6 +91,11 @@ def api_audit():
         type: string
         required: false
         description: Optional label for grouping audits (e.g. device hostname).
+      - name: software_version
+        in: formData
+        type: string
+        required: false
+        description: "Full software release, for example 9.18(4)22. Used for the advisory check when the config does not state it."
     security:
       - ApiKeyHeader: []
     responses:
@@ -118,6 +135,9 @@ def api_audit():
                     type: string
                 detected_hostname:
                   type: string
+                advisories:
+                  type: object
+                  description: "Published CVEs for the software version (ASA, FTD, FortiGate and Palo Alto), or null. Never changes the score."
             error:
               type: string
       400:
@@ -151,43 +171,40 @@ def api_audit():
         return _api_err(MAX_FILE_LIMIT_MESSAGE, 413)
     upload.seek(0)
 
-    suffix = Path(upload.filename).suffix or ".txt"
-    temp_path = _make_temp_path(suffix)
+    temp_path = _make_temp_path()
     upload.save(temp_path)
 
     try:
-        sample = open(temp_path, encoding="utf-8", errors="ignore").read(4096)
+        content = read_config_text(temp_path)
+        vendor = resolve_vendor(vendor, content, upload.filename)
+        if not vendor:
+            return _api_err("Could not auto-detect vendor. Specify vendor explicitly.")
+        try:
+            version = clean_entered(vendor, request.form.get("software_version"))
+        except VersionError as exc:
+            return _api_err(exc.message)
 
-        if vendor in ("auto", "cisco"):
-            detected = detect_vendor(sample, upload.filename)
-            if vendor == "auto":
-                if not detected:
-                    return _api_err(
-                        "Could not auto-detect vendor. Specify vendor explicitly."
-                    )
-                vendor = detected
-            elif vendor == "cisco":
-                vendor = "ftd" if is_ftd_config(sample) else "asa"
-        elif vendor == "asa" and is_ftd_config(sample):
-            vendor = "ftd"
-
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, content, version)
         archive_id = None
         if archive_it:
             archive_id, _ = save_audit(
                 upload.filename,
                 vendor,
-                _findings_to_strings(findings),
+                findings,
                 summary,
                 config_path=temp_path,
                 tag=tag,
+                advisories=advisories,
             )
 
         return _api_ok(
@@ -197,7 +214,8 @@ def api_audit():
                 "summary": summary,
                 "findings": _findings_to_strings(findings),
                 "enriched_findings": findings,
-                "detected_hostname": extract_hostname(vendor, sample),
+                "detected_hostname": extract_hostname(vendor, content),
+                "advisories": advisories,
             }
         )
     except Exception as e:
@@ -240,6 +258,59 @@ def api_audit_get(entry_id):
     if not entry:
         return _api_err("Audit not found.", 404)
     return _api_ok(entry)
+
+
+@api_bp.route("/audit/<entry_id>/advisories", methods=["POST"])
+@limiter.limit("30/minute")
+@_require_role("admin", "auditor")
+def api_audit_advisories(entry_id):
+    """Check an archived audit against the current advisory data.
+    ---
+    tags:
+      - Advisories
+    parameters:
+      - name: entry_id
+        in: path
+        type: string
+        required: true
+        description: Audit entry ID.
+      - name: software_version
+        in: formData
+        type: string
+        required: false
+        description: Full software release, when the config did not state it.
+    security:
+      - ApiKeyHeader: []
+    responses:
+      200:
+        description: "Advisory result. 'changes' lists what is new since the audit."
+      400:
+        description: The vendor is not covered or the version is not a full release.
+      404:
+        description: Audit entry not found.
+    """
+    entry = get_entry(entry_id)
+    if not entry:
+        return _api_err("Audit not found.", 404)
+    try:
+        return _api_ok(recheck_entry(entry, request.form.get("software_version")))
+    except AdvisoryError as exc:
+        return _api_err(exc.message)
+
+
+@api_bp.route("/advisories/status", methods=["GET"])
+def api_advisory_status():
+    """Show how old the advisory data is and whether the last refresh worked.
+    ---
+    tags:
+      - Advisories
+    security:
+      - ApiKeyHeader: []
+    responses:
+      200:
+        description: Advisory data status.
+    """
+    return _api_ok(advisory_store.status())
 
 
 @api_bp.route("/audit/<entry_id>/remediation-plan", methods=["GET"])
@@ -460,27 +531,17 @@ def api_diff():
     try:
         for field in ("config_a", "config_b"):
             f = request.files[field]
-            suffix = Path(f.filename).suffix or ".txt"
-            p = _make_temp_path(suffix)
+            p = _make_temp_path()
             f.save(p)
             paths.append(p)
 
         path_a, path_b = paths
-        sample_a = open(path_a, encoding="utf-8", errors="ignore").read(4096)
+        if any(os.path.getsize(p) > _MAX_FILE_BYTES for p in paths):
+            return _api_err(MAX_FILE_LIMIT_MESSAGE, 413)
 
-        if vendor in ("auto", "cisco"):
-            detected = detect_vendor(sample_a, request.files["config_a"].filename)
-            vendor = (
-                detected
-                if vendor == "auto" and detected
-                else (
-                    ("ftd" if is_ftd_config(sample_a) else "asa")
-                    if vendor == "cisco"
-                    else (detected or "asa")
-                )
-            )
-        elif vendor == "asa" and is_ftd_config(sample_a):
-            vendor = "ftd"
+        content_a = read_config_text(path_a)
+        filename_a = request.files["config_a"].filename
+        vendor = resolve_vendor(vendor, content_a, filename_a) or "asa"
 
         result = diff_configs(vendor, path_a, path_b)
         return _api_ok(result)

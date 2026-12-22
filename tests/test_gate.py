@@ -226,7 +226,11 @@ def test_gate_cli_json_output_is_machine_readable():
     assert doc["provenance"]["config_sha256"]
     assert doc["fidelity"]["vendor"] == "asa"
     assert doc["fidelity"]["maturity"] == "mature"
-    assert doc["policy"] == {"fail_on": "high", "min_score": None}
+    assert doc["policy"] == {
+        "fail_on": "high",
+        "min_score": None,
+        "fail_on_escalation": False,
+    }
     assert isinstance(doc["findings"], list) and doc["findings"]
 
 
@@ -341,3 +345,13 @@ if __name__ == "__main__":
     import pytest
 
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_asa_option_reads_an_ftd_config_like_the_web_app(tmp_path):
+    from cashel.main import _resolve_vendor
+
+    config = tmp_path / "edge.txt"
+    config.write_text("NGFW Version 7.4.1\naccess-list A extended deny ip any any\n")
+    assert _resolve_vendor("asa", str(config)) == "ftd"
+    config.write_text("access-list A extended deny ip any any\n")
+    assert _resolve_vendor("asa", str(config)) == "asa"

@@ -46,8 +46,7 @@ Omit `--vendor` to use auto-detection.
 --compliance stig    DISA STIG
 ```
 
-Compliance checks run without a license or legacy access state when a supported
-framework is selected.
+Compliance checks run when a supported framework is selected.
 
 ## Example output
 
@@ -107,9 +106,12 @@ cashel gate --file fw.cfg --baseline approved/fw.cfg
 | `--fail-on` | `high` | Fail if any finding is at or above this severity (`critical`, `high`, `medium`, `low`) |
 | `--min-score` | none | Fail if the 0–100 audit score is below this value |
 | `--baseline, -b` | none | Approved baseline config; the severity gate then applies only to NEW findings (`min-score` still checks the full audit). New/resolved findings are reported in both output modes. |
+| `--fail-on-escalation` | off | With `--baseline`, also fail when a known finding rises from below the `--fail-on` severity to it. Findings that got worse are always listed. |
 | `--json` | off | Emit the full gate document to stdout |
 
 **Exit codes:** `0` gate passed · `1` gate violation · `2` usage or input error.
+
+A config that could not be read in full has no score and always fails, with the violation rule `audit_incomplete`. A baseline that could not be read in full exits with `2`.
 
 The `--json` document includes provenance — `config_sha256`, config size,
 engine version, and timestamp — so any verdict can be reproduced from the
@@ -132,10 +134,12 @@ These are the commands Cashel issues when connecting to a device via Live SSH.
 
 | Vendor | Command issued |
 |---|---|
-| Cisco (ASA / FTD) | `terminal pager 0` → `show running-config` |
-| Fortinet | `show full-configuration firewall policy` |
+| Cisco (ASA / FTD) | `enable` when needed → `terminal pager 0` → `show running-config` |
+| Fortinet | `show` → `get system status` |
 | iptables (Linux) | `iptables-save` (sudo fallback) |
-| Juniper SRX | `set cli screen-length 0` → `show configuration \| display set` |
+| Juniper SRX | `set cli screen-length 0` → `set cli screen-width 0` → `show configuration \| display set` |
 | nftables (Linux) | `nft list ruleset` (sudo fallback) |
-| Palo Alto | `show config running` |
+| Palo Alto | `set cli pager off` → `set cli config-output-format xml` → `show system info` → `show config running` |
 | pfSense | `cat /conf/config.xml` |
+
+The pager and format commands affect only the current session. Cashel reads until the device prompt returns. If it does not, the audit fails instead of using a partial config.

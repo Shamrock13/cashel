@@ -8,6 +8,7 @@ import tempfile
 
 import cashel.db as db_mod
 from cashel import user_store as us
+from cashel.settings import save_settings
 from cashel._helpers import MAX_FILE_MB, _MAX_FILE_BYTES
 
 
@@ -48,6 +49,7 @@ def _setup_app(tmp_path):
     os.makedirs(audit_mod.REPORTS_FOLDER, exist_ok=True)
 
     us.create_user("auditadmin", "supersecretpass1", "admin")
+    save_settings({"auth_enabled": False})
     return tmp_db, orig_db_path, orig_db_conn, orig_settings_file, orig_reports_folder
 
 

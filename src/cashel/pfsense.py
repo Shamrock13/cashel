@@ -72,6 +72,7 @@ def _rule_metadata(rule):
     return {
         "rule_description": rule.get("descr", ""),
         "interface": rule.get("interface", ""),
+        "policy_scope": rule.get("interface", ""),
         "type": rule.get("type", ""),
         "action": rule.get("type", ""),
         "protocol": rule.get("protocol", ""),
@@ -416,7 +417,7 @@ def check_deny_all_pf(rules):
 
 def check_redundant_rules_pf(rules):
     findings = []
-    seen = []
+    seen = set()
     for r in rules:
         name = r["descr"] or "unnamed"
         scope = _rule_scope(r)
@@ -452,7 +453,7 @@ def check_redundant_rules_pf(rules):
                 )
             )
         else:
-            seen.append(sig)
+            seen.add(sig)
     return findings
 
 

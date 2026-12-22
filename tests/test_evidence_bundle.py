@@ -77,10 +77,12 @@ def _make_client():
 
 def _ensure_user_exists():
     from cashel import user_store as us
+    from cashel.settings import save_settings
     from cashel.user_store import UserValidationError
 
     try:
         us.create_user("testadmin", "TestPass123!", "admin")
+        save_settings({"auth_enabled": False})
     except UserValidationError:
         pass
 

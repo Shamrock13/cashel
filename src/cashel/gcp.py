@@ -22,7 +22,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .models.findings import make_finding
+from .cloud_entries import readable_entries
+from .models.findings import incomplete_findings, make_finding
 
 SENSITIVE_PORTS = {
     "22": "SSH",
@@ -98,7 +99,7 @@ def parse_gcp_firewall(filepath: str) -> tuple[list[dict], str | None]:
     Returns (rules_list, error_str_or_None).
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             data = json.load(fh)
     except Exception as exc:
         return [], f"Failed to parse GCP firewall JSON: {exc}"
@@ -633,7 +634,7 @@ def audit_gcp_firewall(filepath: str) -> tuple[list[dict], list[dict]]:
             _f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 id=_stable_id("parse_error", error),
                 title="GCP firewall JSON parse error",
                 evidence=error,
@@ -644,7 +645,8 @@ def audit_gcp_firewall(filepath: str) -> tuple[list[dict], list[dict]]:
             )
         ], []
 
-    findings: list[dict] = []
+    rules, problems = readable_entries("gcp", rules)
+    findings = incomplete_findings(problems, "gcp")
     findings += check_internet_ingress_gcp(rules)
     findings += check_unrestricted_egress_gcp(rules)
     findings += check_default_network_rules_gcp(rules)

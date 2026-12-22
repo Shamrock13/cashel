@@ -10,12 +10,15 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request, send_file
 
 from cashel.extensions import limiter
+from cashel.advisories.assess import assess_config, clean_entered
+from cashel.advisories.errors import VersionError
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     VENDOR_DISPLAY,
-    detect_vendor,
-    validate_vendor_format,
     extract_hostname,
+    read_config_text,
+    resolve_vendor,
+    validate_vendor_format,
 )
 from cashel._helpers import (
     _err,
@@ -25,7 +28,6 @@ from cashel._helpers import (
     _require_role,
     UPLOAD_FOLDER,
 )
-from cashel.ftd import is_ftd_config
 from cashel.audit_engine import (
     _findings_to_strings,
     _wrap_compliance,
@@ -45,6 +47,7 @@ from cashel.activity_log import (
 from cashel.runtime import DEMO_MODE
 from cashel.reporter import generate_report, write_report_sidecar
 from cashel.settings import get_settings
+from cashel.ssh_connector import SUPPORTED_VENDORS, connect_and_pull
 
 REPORTS_FOLDER = os.environ.get("REPORTS_FOLDER", "/tmp/cashel_reports")
 logger = logging.getLogger(__name__)
@@ -302,7 +305,7 @@ def get_demo_index_data() -> tuple[list, list]:
 
 def _safe_exception_detail(exc: Exception) -> str:
     """Return a client-safe exception summary for non-fatal warnings."""
-    if get_settings().get("error_detail") == "full" or DEMO_MODE:
+    if get_settings().get("error_detail") == "full":
         return str(exc)
     return exc.__class__.__name__
 
@@ -514,18 +517,16 @@ def run_audit():
     if upload.tell() > _MAX_FILE_BYTES:
         return jsonify({"error": MAX_FILE_LIMIT_MESSAGE}), 413
     upload.seek(0)
-    suffix = Path(upload.filename).suffix or ".txt"
-    temp_path = _make_temp_path(suffix)
+    temp_path = _make_temp_path()
     upload.save(temp_path)
 
     try:
-        with open(temp_path, "r", errors="ignore") as f:
-            sample = f.read(16384)
-    except Exception:
-        sample = ""
+        content = read_config_text(temp_path)
+    except OSError:
+        content = ""
 
-    if vendor == "auto":
-        vendor = detect_vendor(sample, upload.filename) or ""
+    # Resolves "auto", and routes Cisco configs to the ASA or FTD parser
+    vendor = resolve_vendor(vendor, content, upload.filename) or ""
 
     if vendor not in ALL_VENDORS:
         os.remove(temp_path)
@@ -533,13 +534,15 @@ def run_audit():
             {"error": "Could not determine vendor. Please select one manually."}
         ), 400
 
-    # Resolve "cisco" (user-facing) or re-route "asa" to "ftd" if file is FTD
-    if vendor in ("cisco", "asa"):
-        vendor = "ftd" if is_ftd_config(sample) else "asa"
+    try:
+        entered_version = clean_entered(vendor, request.form.get("software_version"))
+    except VersionError as exc:
+        os.remove(temp_path)
+        return jsonify({"error": exc.message}), 400
 
-    detected_hostname = extract_hostname(vendor, sample)
+    detected_hostname = extract_hostname(vendor, content)
 
-    is_valid, validation_msg = validate_vendor_format(sample, upload.filename, vendor)
+    is_valid, validation_msg = validate_vendor_format(content, upload.filename, vendor)
     if not is_valid:
         os.remove(temp_path)
         return jsonify(
@@ -549,14 +552,17 @@ def run_audit():
         ), 400
 
     try:
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, content, entered_version)
 
         report_filename = None
         report_warning = None
@@ -571,6 +577,7 @@ def run_audit():
                     compliance,
                     output_path=report_path,
                     summary=summary,
+                    advisories=advisories,
                 )
                 write_report_sidecar(
                     report_path,
@@ -579,6 +586,7 @@ def run_audit():
                     vendor=vendor,
                     compliance=compliance,
                     summary=summary,
+                    advisories=advisories,
                 )
                 report_filename = report_name
             except Exception as exc:
@@ -595,6 +603,7 @@ def run_audit():
                 summary,
                 config_path=temp_path,
                 tag=tag,
+                advisories=advisories,
             )
 
         # Activity log — skipped in demo mode
@@ -621,6 +630,7 @@ def run_audit():
                 "detected_vendor": vendor,
                 "detected_hostname": detected_hostname,
                 "archive_id": archive_id,
+                "advisories": advisories,
             }
         )
 
@@ -674,22 +684,19 @@ def run_diff():
 
     upload_a = request.files["config_a"]
     upload_b = request.files["config_b"]
-    suffix_a = Path(upload_a.filename).suffix or ".txt"
-    suffix_b = Path(upload_b.filename).suffix or ".txt"
-    path_a = _make_temp_path(suffix_a)
-    path_b = _make_temp_path(suffix_b)
+    path_a = _make_temp_path()
+    path_b = _make_temp_path()
     upload_a.save(path_a)
     upload_b.save(path_b)
 
     try:
+        if any(os.path.getsize(p) > _MAX_FILE_BYTES for p in (path_a, path_b)):
+            return jsonify({"error": MAX_FILE_LIMIT_MESSAGE}), 413
+
         # Auto-detect or resolve cisco from the first file if needed
         if vendor in ("auto", "cisco", "asa"):
-            with open(path_a, "r", errors="ignore") as f:
-                sample = f.read(16384)
-            if vendor == "auto":
-                vendor = detect_vendor(sample, upload_a.filename) or ""
-            else:
-                vendor = "ftd" if is_ftd_config(sample) else "asa"
+            content = read_config_text(path_a)
+            vendor = resolve_vendor(vendor, content, upload_a.filename) or ""
 
         if vendor not in ALL_VENDORS:
             return jsonify(
@@ -750,14 +757,11 @@ def live_connect():
 
     if not host or not username or not vendor:
         return jsonify({"error": "host, username, and vendor are required"}), 400
-    if vendor not in ("asa", "ftd", "cisco", "fortinet", "paloalto"):
-        return jsonify(
-            {
-                "error": f"Live SSH not supported for vendor '{vendor}'. Supported: Cisco, Fortinet, Palo Alto Networks"
-            }
-        ), 400
-    if vendor == "cisco":
-        vendor = "asa"
+    any_cisco = vendor == "cisco"
+    if any_cisco:
+        vendor = "asa"  # corrected to ftd below if the device says so
+    if vendor not in SUPPORTED_VENDORS:
+        return jsonify({"error": f"Live SSH not supported for vendor '{vendor}'."}), 400
 
     # PEM key-based auth (optional)
     pem_key_path = None
@@ -775,10 +779,8 @@ def live_connect():
     label = f"{vendor.upper()}@{host}"
 
     try:
-        from cashel.ssh_connector import connect_and_pull
-
         _settings = get_settings()
-        temp_path, _ = connect_and_pull(
+        temp_path, content = connect_and_pull(
             vendor,
             host,
             port,
@@ -789,7 +791,11 @@ def live_connect():
             host_key_policy=_settings.get("ssh_host_key_policy", "warn"),
             pem_key_path=pem_key_path,
             pem_passphrase=pem_passphrase,
+            enable_password=request.form.get("enable_password", ""),
         )
+        if any_cisco:
+            vendor = resolve_vendor("cisco", content, "") or "asa"
+            label = f"{vendor.upper()}@{host}"
     except Exception as e:
         log_activity(
             ACTION_SSH_CONNECT,
@@ -805,14 +811,17 @@ def live_connect():
             os.remove(pem_key_path)
 
     try:
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, content)
 
         # Save successful SSH audits to Audit History (store plain strings)
         archive_id, _ = save_audit(
@@ -822,6 +831,7 @@ def live_connect():
             summary,
             config_path=temp_path,
             tag=tag,
+            advisories=advisories,
         )
 
         # Log successful activity
@@ -846,6 +856,7 @@ def live_connect():
                 "detected_vendor": vendor,
                 "host": host,
                 "archive_id": archive_id,
+                "advisories": advisories,
             }
         )
 
@@ -904,8 +915,7 @@ def bulk_audit():
         if upload.filename == "":
             continue
 
-        suffix = Path(upload.filename).suffix or ".txt"
-        temp_path = _make_temp_path(suffix)
+        temp_path = _make_temp_path()
         upload.save(temp_path)
 
         result_entry = {
@@ -919,30 +929,28 @@ def bulk_audit():
         }
 
         try:
-            with open(temp_path, "r", errors="ignore") as f:
-                sample = f.read(16384)
+            if os.path.getsize(temp_path) > _MAX_FILE_BYTES:
+                result_entry["error"] = MAX_FILE_LIMIT_MESSAGE
+                results.append(result_entry)
+                continue
 
-            vendor = vendor_override
-            if vendor == "auto":
-                vendor = detect_vendor(sample, upload.filename) or ""
+            content = read_config_text(temp_path)
+            vendor = resolve_vendor(vendor_override, content, upload.filename) or ""
 
             if vendor not in ALL_VENDORS:
                 result_entry["error"] = "Could not determine vendor"
                 results.append(result_entry)
                 continue
 
-            if vendor == "asa" and is_ftd_config(sample):
-                vendor = "ftd"
-
             is_valid, validation_msg = validate_vendor_format(
-                sample, upload.filename, vendor
+                content, upload.filename, vendor
             )
             if not is_valid:
                 result_entry["error"] = validation_msg
                 results.append(result_entry)
                 continue
 
-            findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+            findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
             if compliance and vendor not in (
                 "aws",
@@ -951,11 +959,14 @@ def bulk_audit():
                 "iptables",
                 "nftables",
             ):
-                raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+                raw = run_compliance_checks(
+                    vendor, compliance, parse, extra_data, temp_path
+                )
                 findings += [_wrap_compliance(c) for c in raw]
 
             findings = _sort_findings(findings)
             summary = _build_summary(findings)
+            advisories = assess_config(vendor, content)
 
             archive_id = None
             if archive_it:
@@ -969,6 +980,7 @@ def bulk_audit():
                     summary,
                     config_path=temp_path,
                     tag=tag,
+                    advisories=advisories,
                 )
 
             log_activity(
@@ -992,6 +1004,7 @@ def bulk_audit():
                     "enriched_findings": findings,
                     "summary": summary,
                     "archive_id": archive_id,
+                    "advisories": advisories,
                 }
             )
 

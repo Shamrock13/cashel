@@ -42,9 +42,9 @@ def _assert_shadow_metadata(finding, shadowed, shadowing):
 
 
 def _asa_parse(filepath):
-    from ciscoconfparse import CiscoConfParse
+    from cashel.cisco_config import CiscoConfig
 
-    return CiscoConfParse(filepath, ignore_blank_lines=False)
+    return CiscoConfig(filepath)
 
 
 # ── Test 1: Cisco ASA shadow detection ───────────────────────────────────────

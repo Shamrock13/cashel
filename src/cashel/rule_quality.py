@@ -13,9 +13,9 @@ does not apply.
 
 import hashlib
 import json
-import re
 
 from .models.findings import make_finding
+from .models.rules import AddressScope, NormalizedRule, ScopeIndex
 
 
 def _f(
@@ -81,6 +81,37 @@ def _covers(broad, narrow):
     if b & {"any", "all", "*"}:
         return True
     return n.issubset(b)
+
+
+class _EarlierRules:
+    """The rules above the current one, in order."""
+
+    def __init__(self) -> None:
+        self._rules: list[tuple] = []
+        self._sources = ScopeIndex()
+        self._destinations = ScopeIndex()
+
+    def add(self, rule: NormalizedRule, *details) -> None:
+        self._sources.add(len(self._rules), rule.source)
+        self._destinations.add(len(self._rules), rule.destination)
+        self._rules.append((rule, *details))
+
+    def that_may_cover(self, rule: NormalizedRule):
+        """Yield (rule, *details) for each earlier rule worth a full comparison."""
+        options = [
+            found
+            for found in (
+                self._sources.candidates(rule.source),
+                self._destinations.candidates(rule.destination),
+            )
+            if found is not None
+        ]
+        if not options:
+            yield from self._rules
+            return
+        shortest = min(options, key=lambda lists: sum(map(len, lists)))
+        for position in sorted(p for positions in shortest for p in positions):
+            yield self._rules[position]
 
 
 def _forti_policy_name(policy):
@@ -154,10 +185,12 @@ def check_shadow_rules_pa(rules):
     """Detect shadowed rules in a Palo Alto rulebase.
 
     A rule is shadowed if an earlier enabled rule covers a superset of its
-    source, destination, and application/service scope.
+    zones, source, destination, application, and service scope.
     """
+    from .paloalto import _rule_context, normalize_rule, rule_container
+
     findings = []
-    active = []  # list of (name, src, dst, app, svc)
+    containers: dict[str, _EarlierRules] = {}  # by vsys
 
     for rule in rules:
         name = rule.get("name", "unnamed")
@@ -169,12 +202,19 @@ def check_shadow_rules_pa(rules):
 
         if disabled:
             continue
+        normalized = normalize_rule(rule)
+        active = containers.setdefault(rule_container(rule), _EarlierRules())
 
-        for e_name, e_src, e_dst, e_app, e_svc in active:
+        for e_rule, e_name, e_app in active.that_may_cover(normalized):
             if (
-                _covers(e_src, src)
-                and _covers(e_dst, dst)
-                and (_covers(e_app, app) or _covers(e_svc, svc))
+                e_rule.source.covers(normalized.source)
+                and e_rule.destination.covers(normalized.destination)
+                and _covers(e_app, app)
+                and e_rule.service.covers(normalized.service)
+                and _covers(e_rule.source_zones or ("any",), normalized.source_zones)
+                and _covers(
+                    e_rule.destination_zones or ("any",), normalized.destination_zones
+                )
             ):
                 findings.append(
                     _f(
@@ -196,6 +236,7 @@ def check_shadow_rules_pa(rules):
                         metadata=_shadow_metadata(
                             name,
                             e_name,
+                            policy_scope=_rule_context(rule).get("policy_scope", ""),
                             source=src,
                             destination=dst,
                             application=app,
@@ -205,7 +246,7 @@ def check_shadow_rules_pa(rules):
                 )
                 break
 
-        active.append((name, src, dst, app, svc))
+        active.add(normalized, name, app)
 
     return findings
 
@@ -217,10 +258,12 @@ def check_shadow_rules_forti(policies):
     """Detect shadowed policies in a FortiGate policy list.
 
     Disabled policies are skipped.  A policy is shadowed if an earlier active
-    policy covers a superset of its srcaddr, dstaddr, and service scope.
+    policy covers a superset of its interfaces, srcaddr, dstaddr, and service scope.
     """
+    from .fortinet import normalize_policy
+
     findings = []
-    active = []  # list of (name, srcaddr, dstaddr, service, policy)
+    vdoms: dict[str, _EarlierRules] = {}  # by VDOM
 
     for p in policies:
         if p.get("status") == "disable":
@@ -230,9 +273,20 @@ def check_shadow_rules_forti(policies):
         src = p.get("srcaddr", [])
         dst = p.get("dstaddr", [])
         svc = p.get("service", [])
+        rule = normalize_policy(p)
+        active = vdoms.setdefault(p.get("vdom", ""), _EarlierRules())
 
-        for e_name, e_src, e_dst, e_svc, e_policy in active:
-            if _covers(e_src, src) and _covers(e_dst, dst) and _covers(e_svc, svc):
+        for e_rule, e_name, e_policy in active.that_may_cover(rule):
+            if (
+                e_rule.source.covers(rule.source)
+                and e_rule.destination.covers(rule.destination)
+                and e_rule.service.covers(rule.service)
+                and _covers(e_rule.source_zones or ("any",), rule.source_zones)
+                and _covers(
+                    e_rule.destination_zones or ("any",), rule.destination_zones
+                )
+                and e_policy.get("schedule") in (None, "", "always", p.get("schedule"))
+            ):
                 findings.append(
                     _f(
                         "HIGH",
@@ -255,6 +309,7 @@ def check_shadow_rules_forti(policies):
                             **_shadow_metadata(
                                 name,
                                 e_name,
+                                vdom=p.get("vdom", ""),
                                 source=src,
                                 destination=dst,
                                 service=svc,
@@ -266,7 +321,7 @@ def check_shadow_rules_forti(policies):
                 )
                 break
 
-        active.append((name, src, dst, svc, p))
+        active.add(rule, name, p)
 
     return findings
 
@@ -285,24 +340,28 @@ def check_shadow_rules_pfsense(rules):
     # Group by interface — pfSense evaluates rules per interface independently
     by_intf: dict = {}
     for r in rules:
+        if r.get("disabled"):
+            continue
         intf = r.get("interface", "")
         by_intf.setdefault(intf, []).append(r)
 
     for intf, intf_rules in by_intf.items():
-        active = []  # list of (name, src, dst, proto)
+        active = []  # list of (name, src, dst, proto, ports)
 
         for r in intf_rules:
             name = r.get("descr") or "unnamed"
             src = r.get("source", "")
             dst = r.get("destination", "")
             proto = (r.get("protocol") or "any").lower()
+            ports = (r.get("source_port") or "", r.get("destination_port") or "")
 
-            for e_name, e_src, e_dst, e_proto in active:
+            for e_name, e_src, e_dst, e_proto, e_ports in active:
                 src_covered = (e_src == "1") or (e_src == src)
                 dst_covered = (e_dst == "1") or (e_dst == dst)
                 proto_covered = (e_proto == "any") or (e_proto == proto)
+                ports_covered = all(e in ("", p) for e, p in zip(e_ports, ports))
 
-                if src_covered and dst_covered and proto_covered:
+                if src_covered and dst_covered and proto_covered and ports_covered:
                     intf_label = intf or "unknown"
                     findings.append(
                         _f(
@@ -334,42 +393,12 @@ def check_shadow_rules_pfsense(rules):
                     )
                     break
 
-            active.append((name, src, dst, proto))
+            active.append((name, src, dst, proto, ports))
 
     return findings
 
 
 # ── Cisco ASA / FTD ──────────────────────────────────────────────────────────
-
-_ACL_RE = re.compile(
-    r"access-list\s+(\S+)\s+(?:extended\s+)?(permit|deny)\s+(\S+)\s+(.*)",
-    re.IGNORECASE,
-)
-
-
-def _parse_asa_rule(text):
-    """Extract structured fields from a Cisco ASA/FTD ACL entry.
-
-    Returns a dict with keys: acl, action, proto, src_any, dst_any, raw.
-    Returns None if the line does not match the expected ACL format.
-    """
-    m = _ACL_RE.match(text.strip())
-    if not m:
-        return None
-    acl_name = m.group(1)
-    action = m.group(2).lower()
-    proto = m.group(3).lower()
-    rest = m.group(4).split()
-    src_any = bool(rest) and rest[0].lower() == "any"
-    dst_any = "any" in [t.lower() for t in rest[1:]]
-    return {
-        "acl": acl_name,
-        "action": action,
-        "proto": proto,
-        "src_any": src_any,
-        "dst_any": dst_any,
-        "raw": text.strip(),
-    }
 
 
 def check_shadow_rules_asa(parse, vendor: str = "asa"):
@@ -381,24 +410,21 @@ def check_shadow_rules_asa(parse, vendor: str = "asa"):
     """
     findings = []
     acl_rules: dict = {}
-    from .audit_engine import (
-        _asa_acl_entries,
-        _asa_scope_is_any,
-        parse_asa_object_context,
-    )
+    from .audit_engine import _asa_acl_entries
 
-    context = parse_asa_object_context(parse)
-    for parsed in _asa_acl_entries(parse, context):
+    for parsed in _asa_acl_entries(parse):
         acl_rules.setdefault(parsed["acl_name"], []).append(parsed)
 
     for acl_name, rules in acl_rules.items():
         for i, rule in enumerate(rules):
+            scope = rule["rule"]
             if (
-                _asa_scope_is_any(rule["expanded_source"])
-                and _asa_scope_is_any(rule["expanded_destination"])
-                and rule["protocol"] in ("ip", "any")
+                scope.service.all
+                and scope.source.is_any
+                and scope.destination.is_any
+                and not scope.source_zones
+                and not scope.destination_zones
             ):
-                # Every entry after position i in this ACL is unreachable
                 for shadowed in rules[i + 1 :]:
                     findings.append(
                         _f(
@@ -441,7 +467,7 @@ def check_shadow_rules_asa(parse, vendor: str = "asa"):
 
 # ── Azure NSG ────────────────────────────────────────────────────────────────
 
-_AZURE_ANY = {"*", "internet", "any", "0.0.0.0/0", "::/0"}
+_AZURE_ANY = {"*", "any"}
 
 
 def _azure_shadow_id(
@@ -464,14 +490,54 @@ def _azure_shadow_id(
     return f"CASHEL-AZURE-REDUNDANCY-{digest}"
 
 
-def _azure_src_any(props):
-    return props.get("sourceAddressPrefix", "").lower() in _AZURE_ANY
+def _azure_addresses(props, side) -> AddressScope:
+    """Addresses on one side ("source" or "destination") of an NSG rule."""
+    names = _azure_list_or_single(
+        props, f"{side}AddressPrefix", f"{side}AddressPrefixes"
+    ) + [
+        str(group.get("id", "")) if isinstance(group, dict) else str(group)
+        for group in props.get(f"{side}ApplicationSecurityGroups") or []
+    ]
+    if not names or any(name.lower() in _AZURE_ANY for name in names):
+        return AddressScope.any()
+    return AddressScope.union(
+        AddressScope.network(name) or AddressScope.unknown(name.lower())
+        for name in names
+    )
 
 
-def _azure_port_any(props):
-    port = props.get("destinationPortRange", "")
-    multi = props.get("destinationPortRanges", [])
-    return port == "*" or (not port and not multi)
+def _azure_ports(props, side) -> tuple[tuple[int, int], ...]:
+    ports = _azure_list_or_single(props, f"{side}PortRange", f"{side}PortRanges")
+    if not ports or "*" in ports:
+        return ((0, 65535),)
+    ranges = []
+    for port in ports:
+        low, _, high = port.partition("-")
+        ranges.append((int(low), int(high or low)))
+    return tuple(ranges)
+
+
+def _azure_scope(rule) -> tuple:
+    """(protocol, addresses and ports for each side) of an NSG rule."""
+    props = rule.get("properties", rule)
+    return (
+        str(props.get("protocol") or "*").lower(),
+        [
+            (_azure_addresses(props, side), _azure_ports(props, side))
+            for side in ("source", "destination")
+        ],
+    )
+
+
+def _azure_covers(earlier, later) -> bool:
+    """Whether every packet in the later scope is also in the earlier one."""
+    if earlier[0] not in ("*", later[0]):
+        return False
+    return all(
+        all(any(a <= lo and hi <= b for a, b in e_ports) for lo, hi in ports)
+        and e_addresses.covers(addresses)
+        for (e_addresses, e_ports), (addresses, ports) in zip(earlier[1], later[1])
+    )
 
 
 def _azure_list_or_single(props, single_key, multi_key):
@@ -584,31 +650,17 @@ def check_shadow_rules_azure(nsgs):
                 key=lambda r: int((r.get("properties", r)).get("priority", 999)),
             )
 
-            active = []  # (name, priority, src_any, port_any, proto, rule)
+            active = []  # (name, priority, scope, rule)
 
             for rule in sorted_rules:
                 props = rule.get("properties", rule)
                 name = rule.get("name", "unnamed")
                 priority = props.get("priority", "?")
-                src_any = _azure_src_any(props)
-                port_any = _azure_port_any(props)
-                proto = props.get("protocol", "*")
 
-                for (
-                    e_name,
-                    e_prio,
-                    e_src_any,
-                    e_port_any,
-                    e_proto,
-                    earlier_rule,
-                ) in active:
-                    proto_covered = e_proto in ("*", proto)
-                    # broad rule covers narrow if it is at least as permissive in every dimension
-                    if (
-                        (e_src_any or not src_any)
-                        and (e_port_any or not port_any)
-                        and proto_covered
-                    ):
+                scope = _azure_scope(rule)
+
+                for e_name, e_prio, e_scope, earlier_rule in active:
+                    if _azure_covers(e_scope, scope):
                         findings.append(
                             _f(
                                 "HIGH",
@@ -644,7 +696,7 @@ def check_shadow_rules_azure(nsgs):
                         )
                         break
 
-                active.append((name, priority, src_any, port_any, proto, rule))
+                active.append((name, priority, scope, rule))
 
     return findings
 
@@ -725,7 +777,7 @@ def run_rule_quality_checks(vendor: str, parse, extra_data) -> list:
     Args:
         vendor:     Vendor string (asa, ftd, paloalto, fortinet, pfsense, azure).
                     AWS SGs are excluded — their rules have no evaluation order.
-        parse:      CiscoConfParse object for asa/ftd; None for all other vendors.
+        parse:      CiscoConfig object for asa/ftd; None for all other vendors.
         extra_data: Parsed rules/policies list for non-Cisco vendors; None for asa/ftd.
 
     Returns a (possibly empty) list of finding dicts.  Never raises — errors are

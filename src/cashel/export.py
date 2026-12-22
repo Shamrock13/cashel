@@ -8,8 +8,10 @@ import csv
 import io
 import json
 
+from . import __version__
+
 TOOL_NAME = "Cashel"
-TOOL_VERSION = "2.1.0"
+TOOL_VERSION = __version__
 TOOL_INFO_URI = "https://github.com/Shamrock13/cashel"
 
 
@@ -59,6 +61,8 @@ def to_json(entry: dict) -> str:
     }
     if entry.get("provenance"):
         payload["provenance"] = entry["provenance"]
+    if entry.get("advisories"):
+        payload["advisories"] = entry["advisories"]
     return json.dumps(payload, indent=2)
 
 
@@ -182,6 +186,65 @@ def to_sarif(entry: dict) -> str:
             }
         ],
     }
+    properties = {}
     if entry.get("provenance"):
-        sarif["runs"][0]["properties"] = {"provenance": entry["provenance"]}
+        properties["provenance"] = entry["provenance"]
+    if entry.get("advisories"):
+        # Not SARIF results: a published CVE for a version is not a config finding.
+        properties["advisories"] = entry["advisories"]
+    if properties:
+        sarif["runs"][0]["properties"] = properties
     return json.dumps(sarif, indent=2)
+
+
+# ── Advisories ───────────────────────────────────────────────────────────────
+
+
+def _cell(value) -> str:
+    """Keep spreadsheets from running text that came from an advisory."""
+    text = "" if value is None else str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def advisories_to_csv(advisories: dict) -> str:
+    """Serialize the advisory result, one row per CVE."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, quoting=csv.QUOTE_ALL)
+    writer.writerow(
+        [
+            "cve",
+            "outcome",
+            "known_exploited_since",
+            "severity",
+            "score",
+            "title",
+            "product",
+            "version",
+            "fixed_in",
+            "conditions",
+            "evidence",
+            "advisory_url",
+            "record_sha256",
+        ]
+    )
+    for item in [*advisories.get("items", []), *advisories.get("unknown", [])]:
+        kev = item["known_exploited"] or {}
+        writer.writerow(
+            _cell(value)
+            for value in (
+                item["cve"],
+                item["outcome"],
+                kev.get("date_added"),
+                item["severity"],
+                item["score"],
+                item["title"],
+                advisories["product_label"],
+                advisories["version"],
+                ", ".join(item.get("fixed_in", [])),
+                item.get("conditions"),
+                item["evidence"],
+                item["advisory_url"],
+                item["sha256"],
+            )
+        )
+    return buf.getvalue()

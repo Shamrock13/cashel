@@ -31,6 +31,7 @@ Back up these together:
 
 - SQLite database
 - `CASHEL_KEY_FILE`
+- `SETTINGS_FILE`
 - Reports if you need historical evidence artifacts
 
 If the database is restored without the matching Fernet key, scheduled SSH credentials and other encrypted values may be unrecoverable.
@@ -54,8 +55,3 @@ Never commit:
 - webhook URLs or secrets
 - OIDC secrets
 - real firewall configs
-
-## Compliance Access
-
-Compliance checks are not gated by a license file or legacy access state. Do not
-configure or persist old `LICENSE_PATH` files for current deployments.

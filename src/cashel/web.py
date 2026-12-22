@@ -1,5 +1,3 @@
-import atexit
-import importlib.metadata
 import os
 import secrets
 import time
@@ -7,11 +5,13 @@ import time
 from flask import Flask, g, jsonify, render_template, request, url_for
 from flasgger import Swagger
 
+from . import __version__
 from .extensions import csrf, limiter
 from .runtime import DEMO_MODE
-from .archive import list_archive
+from .archive import latest_audit_at
 from .settings import get_settings
-from .scheduler_runner import start_scheduler, stop_scheduler, scheduler_available
+from . import scheduler_service
+from .schedule_runs import heartbeat_age, scheduler_running
 from .syslog_handler import configure_syslog
 from ._helpers import MAX_FILE_MB, UPLOAD_FOLDER, _require_auth_impl
 
@@ -115,10 +115,7 @@ def _static_asset_version(filename: str) -> str:
         pass
     if version_parts:
         return "-".join(version_parts)
-    try:
-        return importlib.metadata.version("cashel")
-    except importlib.metadata.PackageNotFoundError:
-        return "dev"
+    return __version__
 
 
 @app.context_processor
@@ -126,7 +123,7 @@ def _static_asset_helpers():
     def static_asset(filename: str) -> str:
         return url_for("static", filename=filename, v=_static_asset_version(filename))
 
-    return {"static_asset": static_asset}
+    return {"static_asset": static_asset, "cashel_version": __version__}
 
 
 @app.before_request
@@ -189,22 +186,38 @@ def _require_auth():
     return _require_auth_impl(DEMO_MODE)
 
 
+@app.route("/livez")
+def livez():
+    """Web liveness for container probes: no database, always public."""
+    return jsonify({"ok": True})
+
+
+@app.route("/health/scheduler")
+def scheduler_health():
+    """Always public: 503 when scheduled audits have stopped running."""
+    if DEMO_MODE:
+        return jsonify({"ok": True, "status": "disabled"})
+    running = scheduler_running()
+    age = heartbeat_age()
+    return jsonify(
+        {
+            "ok": running,
+            "status": "running" if running else "stopped",
+            "heartbeat_age_seconds": None if age is None else round(age),
+        }
+    ), 200 if running else 503
+
+
 @app.route("/health")
 def health():
-    """Container health/readiness probe — always public."""
-    try:
-        _version = importlib.metadata.version("cashel")
-    except importlib.metadata.PackageNotFoundError:
-        _version = "dev"
-    entries = list_archive()
-    last_audit = entries[0]["timestamp"] if entries else None
+    """Health summary — always public."""
     return jsonify(
         {
             "ok": True,
-            "version": _version,
+            "version": __version__,
             "uptime_seconds": round(time.time() - _start_time),
-            "scheduler_running": scheduler_available(),
-            "last_audit_at": last_audit,
+            "scheduler_running": scheduler_running(),
+            "last_audit_at": latest_audit_at(),
         }
     )
 
@@ -234,6 +247,7 @@ from .blueprints.history import history_bp  # noqa: E402
 from .blueprints.schedules import schedules_bp  # noqa: E402
 from .blueprints.settings_bp import settings_bp  # noqa: E402
 from .blueprints.reports import reports_bp  # noqa: E402
+from .blueprints.advisories import advisories_bp  # noqa: E402
 from .blueprints.api_v1 import api_bp  # noqa: E402
 
 app.register_blueprint(auth_bp)
@@ -242,6 +256,7 @@ app.register_blueprint(history_bp)
 app.register_blueprint(schedules_bp)
 app.register_blueprint(settings_bp)
 app.register_blueprint(reports_bp)
+app.register_blueprint(advisories_bp)
 app.register_blueprint(api_bp)
 
 from .db import init_db  # noqa: E402
@@ -250,19 +265,17 @@ init_db()
 
 
 # ── Startup ───────────────────────────────────────────────────────────────────
-# When running under gunicorn with multiple workers, only the first worker
-# starts the scheduler (the others have CASHEL_SKIP_SCHEDULER=1 set by
-# gunicorn.conf.py).
+# Importing this module never starts the scheduler: gunicorn.conf.py starts it as
+# its own process, and main() starts it for the single-process dev server.
 
-if os.environ.get("CASHEL_SKIP_SCHEDULER") != "1":
-    start_scheduler()
-    atexit.register(stop_scheduler)
 if not DEMO_MODE:
     configure_syslog(get_settings())
 
 
 def main():
     port = int(os.environ.get("PORT", 5000))
+    if scheduler_service.enabled():
+        scheduler_service.start_in_background()
     app.run(host="0.0.0.0", port=port, debug=False)
 
 

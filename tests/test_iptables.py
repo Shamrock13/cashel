@@ -10,7 +10,11 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from cashel.audit_engine import _findings_to_strings
+from cashel.audit_engine import (
+    _build_summary,
+    _findings_to_strings,
+    run_vendor_audit,
+)
 from cashel.export import to_csv, to_json, to_sarif
 from cashel.iptables import (
     parse_iptables,
@@ -547,6 +551,51 @@ def test_audit_nftables_secure():
         assert len(high) == 0
     finally:
         os.unlink(path)
+
+
+def _nft_json(policy="drop"):
+    chain = {"family": "inet", "table": "filter", "name": "input", "type": "filter"}
+    match = {"left": {"payload": {"protocol": "tcp", "field": "dport"}}, "right": 22}
+    rule = {"family": "inet", "table": "filter", "chain": "input"}
+    expr = [{"match": {"op": "==", **match}}, {"accept": None}]
+    return json.dumps(
+        {
+            "nftables": [
+                {"chain": {**chain, "hook": "input", "policy": policy}},
+                {"rule": {**rule, "expr": expr}},
+            ]
+        }
+    )
+
+
+def test_nftables_json_never_gets_a_score():
+    """It opens SSH to everyone, which the JSON reader does not see."""
+    for content in (_nft_json(), "\n" + _nft_json(), "[]", '{"other": 1}'):
+        path = _write(content)
+        try:
+            summary = _build_summary(run_vendor_audit("nftables", path)[0])
+        finally:
+            os.unlink(path)
+        assert (summary["status"], summary["score"]) == ("incomplete", None)
+        assert "nft list ruleset" in summary["incomplete_reasons"][0]
+
+
+def test_nftables_json_still_reports_an_open_default_policy():
+    path = _write(_nft_json("accept"))
+    try:
+        findings = run_vendor_audit("nftables", path)[0]
+    finally:
+        os.unlink(path)
+    assert any(f["id"] == "CASHEL-NFTABLES-HYGIENE-001" for f in findings)
+
+
+def test_damaged_nftables_json_is_not_read_as_text():
+    path = _write('{"nftables": [{"table": {}}]} trailing')
+    try:
+        summary = _build_summary(run_vendor_audit("nftables", path)[0])
+    finally:
+        os.unlink(path)
+    assert summary["status"] == "incomplete"
 
 
 def test_audit_nftables_parse_error():

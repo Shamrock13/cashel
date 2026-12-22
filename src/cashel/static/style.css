@@ -625,3 +625,20 @@ html[data-theme="dark"] .run-row .rn-score.bad  { color: oklch(0.78 0.18 25); }
 }
 .accent-swatch-wrap { display: flex; flex-direction: column; align-items: center; gap: 5px; }
 .accent-swatch-wrap .swatch-label { font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3); font-weight: 500; }
+
+/* ── Software advisories ───────────────────────────────── */
+.adv-headline { font-size: 15px; line-height: 1.6; margin: 0 0 16px; }
+.adv-kev, .adv-error { color: var(--crit); }
+.adv-error { font-size: 13px; }
+.adv-row { padding: 14px 0; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+.adv-row-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.adv-outcome { font-weight: 600; color: var(--ink); }
+.adv-title { color: var(--ink); font-size: 14px; margin: 6px 0 2px; }
+.adv-why, .adv-source { color: var(--ink-3); }
+.adv-source { font-size: 12px; line-height: 1.6; margin-top: 16px; }
+.adv-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 16px 0; }
+.adv-version { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 12px 0; font-size: 13px; }
+.adv-version label { display: grid; gap: 6px; }
+#advisoryCard details, #connAdvisoryCard details, #advisoryModalBody details { font-size: 13px; margin: 8px 0; color: var(--ink-2); }
+#advisoryCard summary, #connAdvisoryCard summary, #advisoryModalBody summary { cursor: pointer; }
+#advisoryModalBody .section-head { margin: 0 0 16px; }

@@ -10,7 +10,7 @@ from os import unlink as _os_unlink
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from ciscoconfparse import CiscoConfParse
+from cashel.cisco_config import CiscoConfig
 
 from cashel.audit_engine import (
     _audit_asa,
@@ -37,7 +37,7 @@ def _parse(cfg_text: str):
     with tempfile.NamedTemporaryFile(mode="w", suffix=".cfg", delete=False) as fh:
         fh.write(cfg_text)
         path = fh.name
-    parse = CiscoConfParse(path, ignore_blank_lines=False)
+    parse = CiscoConfig(path)
     _os_unlink(path)
     return parse
 

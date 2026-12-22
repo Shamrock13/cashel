@@ -24,8 +24,11 @@ MAX_FILE_LIMIT_MESSAGE = f"File exceeds the {MAX_FILE_MB} MB per-file limit."
 UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "/tmp/cashel_uploads")
 
 
-def _make_temp_path(suffix: str) -> str:
-    """Return a writable temp path, preferring UPLOAD_FOLDER with system-temp fallback."""
+def _make_temp_path(suffix: str = ".txt") -> str:
+    """Return a writable temp path, preferring UPLOAD_FOLDER with system-temp fallback.
+
+    *suffix* must be fixed text, never part of an uploaded file's name.
+    """
     candidate = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4()}{suffix}")
     try:
         fd = os.open(candidate, os.O_CREAT | os.O_WRONLY, 0o600)
@@ -45,12 +48,13 @@ _AUTH_EXEMPT_ENDPOINTS = {
     "auth.setup",
     "auth.setup_post",
     "health",
+    "livez",
+    "scheduler_health",
     "static",
     "audit.demo_sample_report",
 }
 
 _TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
-_FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 
 # Swagger UI static assets can stay public; the docs UI/spec routes are gated below.
 _AUTH_EXEMPT_PATH_PREFIXES = ("/flasgger_static/",)
@@ -67,8 +71,8 @@ def api_docs_public_enabled() -> bool:
 def query_api_key_allowed() -> bool:
     """Return whether deprecated ?api_key= authentication is still accepted."""
     return (
-        os.environ.get("CASHEL_ALLOW_QUERY_API_KEY", "true").strip().lower()
-        not in _FALSEY_ENV_VALUES
+        os.environ.get("CASHEL_ALLOW_QUERY_API_KEY", "").strip().lower()
+        in _TRUTHY_ENV_VALUES
     )
 
 
@@ -193,12 +197,16 @@ def _require_auth_impl(demo_mode: bool):
     if session.get("authenticated") and session.get("user_id"):
         lifetime = settings.get("session_lifetime_minutes", 480)
         if time.time() - session.get("last_seen", 0) < lifetime * 60:
-            session["last_seen"] = time.time()
-            g.auth_method = "session"
             from .user_store import get_user_by_id
 
-            g.current_user = get_user_by_id(session["user_id"])
-            return
+            # A deleted user must not pass: no user means "login is off" to
+            # _require_role, which then allows everything.
+            user = get_user_by_id(session["user_id"])
+            if user:
+                session["last_seen"] = time.time()
+                g.auth_method = "session"
+                g.current_user = user
+                return
         session.clear()
 
     # Not authenticated

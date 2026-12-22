@@ -252,7 +252,7 @@ body {
     <tr><td>Vendor / syntax</td><td>{{ report.vendor_label }}</td></tr>
     <tr><td>Framework</td><td>{{ report.compliance }}</td></tr>
     <tr><td>PDF artifact</td><td class="mono">{{ report.pdf_filename }}</td></tr>
-    <tr><td>Engine</td><td>Cashel 2.0.0 - deterministic, offline</td></tr>
+    <tr><td>Engine</td><td>Cashel {{ cashel_version }} - deterministic, offline</td></tr>
   </table>
 
   <div class="section-lbl"><h2>Findings &amp; remediation</h2><span class="idx">03</span></div>
@@ -288,8 +288,10 @@ body {
     </div>
   {% endif %}
 
+  {% include "_report_advisories.html" %}
+
   <footer class="doc-foot">
-    <div>Cashel 2.0.0 / {{ report.report_id }}</div>
+    <div>Cashel {{ cashel_version }} / {{ report.report_id }}</div>
     <div>Confidential - internal use only</div>
   </footer>
 </main>

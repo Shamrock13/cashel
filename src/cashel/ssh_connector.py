@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
-import time
-import uuid
+import re
+import socket
 import tempfile
+import uuid
+
+from .ssh_shell import DeviceReadError, DeviceShell, ReadLimit
 
 try:
     import paramiko  # type: ignore[import-untyped]
@@ -14,8 +18,7 @@ try:
 except ImportError:
     PARAMIKO_AVAILABLE = False
 
-RECV_TIMEOUT = 30  # seconds to wait for device output
-RECV_CHUNK = 65536
+log = logging.getLogger(__name__)
 
 
 def _require_paramiko():
@@ -26,24 +29,45 @@ def _require_paramiko():
         )
 
 
-def _read_until_idle(channel, timeout=RECV_TIMEOUT, idle_secs=1.5):
-    """Read from channel until no data arrives for idle_secs, or timeout expires."""
-    output = b""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if channel.recv_ready():
-            chunk = channel.recv(RECV_CHUNK)
-            if not chunk:
-                break
-            output += chunk
-        else:
-            time.sleep(0.3)
-            # If no data for idle_secs consecutively, assume done
-            if not channel.recv_ready():
-                time.sleep(idle_secs)
-                if not channel.recv_ready():
-                    break
-    return output.decode("utf-8", errors="ignore")
+def known_hosts_file() -> str:
+    """Pinned SSH host keys, kept beside the encryption key by default."""
+    from .crypto import _key_file
+
+    return os.environ.get("CASHEL_KNOWN_HOSTS") or os.path.join(
+        os.path.dirname(os.path.abspath(_key_file())), "known_hosts"
+    )
+
+
+def _changed_key_message(hostname: str) -> str:
+    return (
+        f"The SSH host key for {hostname} has changed, so no password was sent. "
+        "If the device was replaced or its keys were regenerated, remove the old "
+        f"key with: ssh-keygen -f {known_hosts_file()} -R '{hostname}'"
+    )
+
+
+def _pin_policy():
+    class PinOnFirstUse(paramiko.MissingHostKeyPolicy):
+        """Save the key a host shows first; refuse any other key after that."""
+
+        def missing_host_key(self, client, hostname, key):
+            # Paramiko also gets here when a known host offers another key type.
+            known = client.get_host_keys().lookup(hostname)
+            if known or client._system_host_keys.lookup(hostname):
+                raise paramiko.SSHException(_changed_key_message(hostname))
+            path = known_hosts_file()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="ascii") as f:
+                f.write(f"{hostname} {key.get_name()} {key.get_base64()}\n")
+            log.warning(
+                "Pinned new SSH host key for %s: %s %s",
+                hostname,
+                key.get_name(),
+                key.get_fingerprint().hex(":"),
+            )
+
+    return PinOnFirstUse()
 
 
 def _make_client(
@@ -59,33 +83,27 @@ def _make_client(
     """Create and connect a Paramiko SSH client.
 
     *host_key_policy* controls how unknown host keys are handled:
-      ``"strict"``   — RejectPolicy: refuse connections to hosts not in
-                       known_hosts.  Most secure; requires pre-population of
-                       ~/.ssh/known_hosts or the system known_hosts file.
-      ``"warn"``     — WarningPolicy: log a warning and continue.  Balances
-                       usability with visibility (default, replaces old insecure
-                       AutoAddPolicy).
-      ``"auto_add"`` — AutoAddPolicy: silently accept any host key.  Insecure
-                       (MITM-vulnerable); available only for isolated lab use.
+      ``"strict"`` — RejectPolicy: refuse connections to hosts not in
+                     known_hosts.  Most secure; requires the key in
+                     ~/.ssh/known_hosts, the system file, or Cashel's own.
+      ``"warn"``   — pin on first use (default): save the first key a host
+                     shows, log it, and refuse the host if the key changes.
 
     *pem_key_path* — path to a PEM private key file (RSA, ECDSA, or Ed25519).
       When provided, key-based authentication is used instead of a password.
     *pem_passphrase* — optional passphrase for an encrypted PEM key.
     """
     client = paramiko.SSHClient()
-    # Load system + user known_hosts so strict/warn modes work with pre-approved keys.
     client.load_system_host_keys()
-    try:
-        client.load_host_keys(os.path.expanduser("~/.ssh/known_hosts"))
-    except FileNotFoundError:
-        pass
-    _policy_map = {
-        "strict": paramiko.RejectPolicy,
-        "warn": paramiko.WarningPolicy,
-        "auto_add": paramiko.AutoAddPolicy,
-    }
-    policy_cls = _policy_map.get(host_key_policy, paramiko.WarningPolicy)
-    client.set_missing_host_key_policy(policy_cls())
+    for path in (known_hosts_file(), os.path.expanduser("~/.ssh/known_hosts")):
+        try:
+            client.load_host_keys(path)
+        except FileNotFoundError:
+            pass
+    if host_key_policy == "strict":
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    else:
+        client.set_missing_host_key_policy(_pin_policy())
 
     connect_kwargs: dict = {
         "hostname": host,
@@ -114,316 +132,144 @@ def _make_client(
     else:
         connect_kwargs["password"] = password
 
-    client.connect(**connect_kwargs)
+    try:
+        client.connect(**connect_kwargs)
+    except paramiko.BadHostKeyException as exc:
+        client.close()
+        raise paramiko.SSHException(_changed_key_message(exc.hostname)) from exc
+    except Exception:
+        client.close()
+        raise
     return client
 
 
-# ── Cisco ASA ─────────────────────────────────────────────────────────────────
-
-
-def _pull_asa(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
+def _exec(client, command: str, timeout: int, max_seconds: float, failed: str) -> str:
+    """Run one command to its end and return its output."""
+    limit = ReadLimit(max_seconds)
+    what = "reading the configuration"
+    _, stdout, _ = client.exec_command(command, timeout=timeout)
+    channel = stdout.channel
+    chunks = []
     try:
-        ch = client.invoke_shell()
-        time.sleep(1)
-        ch.recv(RECV_CHUNK)  # flush banner
-        ch.send("terminal pager 0\n")
-        time.sleep(0.5)
-        ch.recv(RECV_CHUNK)
-        ch.send("show running-config\n")
-        return _read_until_idle(ch)
-    finally:
-        client.close()
+        while chunk := channel.recv(65536):
+            limit.check(what, len(chunk))
+            chunks.append(chunk)
+    except socket.timeout as exc:
+        raise DeviceReadError(
+            f"The host stopped answering while {what}, so nothing was audited."
+        ) from exc
+    if not channel.status_event.wait(timeout):
+        raise DeviceReadError("The host did not say whether the command worked.")
+    out = b"".join(chunks).decode("utf-8", errors="ignore")
+    if channel.recv_exit_status() != 0 or not out.strip():
+        raise RuntimeError(failed)
+    return out
 
 
-# ── Fortinet ──────────────────────────────────────────────────────────────────
+# ── Network devices (interactive shell) ───────────────────────────────────────
 
 
-def _pull_fortinet(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
-    try:
-        ch = client.invoke_shell()
-        time.sleep(1)
-        ch.recv(RECV_CHUNK)
-        ch.send("config global\n")
-        time.sleep(0.5)
-        ch.recv(RECV_CHUNK)
-        ch.send("show full-configuration firewall policy\n")
-        return _read_until_idle(ch, timeout=45)
-    finally:
-        client.close()
-
-
-# ── Palo Alto Networks ────────────────────────────────────────────────────────
-
-
-def _pull_paloalto(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull running config via PA CLI SSH command."""
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
-    try:
-        stdin, stdout, stderr = client.exec_command(
-            "show config running", timeout=timeout
+def _reject_errors(output: str, command: str) -> str:
+    """Raise when the device answered a command with an error."""
+    head = output.strip()[:300]
+    if re.match(
+        r"(?:%|ERROR:|Command fail|Unknown action|Unknown command|Invalid syntax"
+        r"|Syntax error|error:|\^)",
+        head,
+        re.IGNORECASE,
+    ):
+        raise DeviceReadError(
+            f"The device rejected '{command}': {head.splitlines()[0]} "
+            "Check that the account may read the full configuration."
         )
-        # PA can take several seconds to dump the XML
-        time.sleep(5)
-        out = stdout.read()
-        return out.decode("utf-8", errors="ignore")
-    finally:
-        client.close()
+    return output
 
 
-# ── Cisco FTD ─────────────────────────────────────────────────────────────────
-# FTD LINA CLI accepts the same commands as ASA for pulling the running config.
+def _pull_asa(shell: DeviceShell, password: str, enable_password: str) -> str:
+    # The FTD shell shows a bare ">" and has no enable mode or pager command.
+    if shell.prompt != ">":
+        if shell.prompt.endswith(">"):
+            shell.enable(enable_password or password)
+        shell.run("terminal pager 0")
+    command = "show running-config"
+    return _reject_errors(shell.run(command), command)
 
 
-def _pull_ftd(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull FTD running config via LINA CLI (same as ASA)."""
-    return _pull_asa(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
+def _pull_fortinet(shell: DeviceShell, *_) -> str:
+    # The pager setting is stored on the device, so page through instead.
+    config = _reject_errors(shell.run("show"), "show")
+    if "#config-version=" not in config:
+        version = re.search(r"^Version:.*", shell.run("get system status"), re.M)
+        if version:
+            config = f"#{version.group(0).strip()}\n{config}"
+    return config
 
 
-# ── Juniper SRX ───────────────────────────────────────────────────────────────
-
-
-def _pull_juniper(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull Juniper SRX config in set-format via Junos CLI SSH shell.
-
-    Disables the screen-length pager first so the full config is returned
-    without interactive ``---more---`` prompts.
-    """
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
-    try:
-        ch = client.invoke_shell()
-        time.sleep(2)
-        ch.recv(RECV_CHUNK)  # flush banner / login output
-        ch.send("set cli screen-length 0\n")
-        time.sleep(0.5)
-        ch.recv(RECV_CHUNK)
-        ch.send("show configuration | display set\n")
-        return _read_until_idle(ch, timeout=max(timeout, 90))
-    finally:
-        client.close()
-
-
-# ── pfSense ───────────────────────────────────────────────────────────────────
-
-
-def _pull_pfsense(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull pfSense config.xml via SSH exec_command.
-
-    Requires the SSH user to have shell access (not just the menu).
-    The config file is at /conf/config.xml on all modern pfSense releases.
-    """
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
-        timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
-    )
-    try:
-        stdin, stdout, stderr = client.exec_command(
-            "cat /conf/config.xml", timeout=timeout
+def _pull_paloalto(shell: DeviceShell, *_) -> str:
+    shell.run("set cli pager off")
+    shell.run("set cli config-output-format xml")
+    version = re.search(r"^sw-version:\s*(\S+)", shell.run("show system info"), re.M)
+    output = shell.run("show config running")
+    start, end = output.find("<config"), output.rfind("</config>")
+    if start < 0 or end < 0:
+        raise DeviceReadError(
+            "The device did not return its configuration as XML. "
+            "Check that the account may run 'show config running'."
         )
-        out = stdout.read()
-        return out.decode("utf-8", errors="ignore")
-    finally:
-        client.close()
+    config = output[start : end + len("</config>")] + "\n"
+    if version:
+        config += f"<!-- sw-version: {version.group(1)} -->\n"
+    return config
 
 
-# ── iptables (Linux) ──────────────────────────────────────────────────────────
+def _pull_juniper(shell: DeviceShell, *_) -> str:
+    if shell.prompt.endswith("%"):  # root logs in to the Unix shell
+        shell.change_mode("cli")
+    shell.run("set cli screen-length 0")
+    shell.run("set cli screen-width 0")
+    command = "show configuration | display set"
+    output = _reject_errors(shell.run(command), command)
+    # Clustered devices print the node role on the line above the prompt.
+    return re.sub(r"\n*\{[a-z]+(?::node\d+)?\}\s*\Z", "\n", output)
 
 
-def _pull_iptables(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull iptables rules via SSH using iptables-save.
+# ── Hosts (single command) ────────────────────────────────────────────────────
 
-    Tries the direct command first; falls back to sudo if the account is not root.
-    The connecting user must have password-less sudo or run as root.
-    """
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
+
+def _pull_pfsense(client, timeout: int, max_seconds: float) -> str:
+    """Needs an SSH user with shell access, not only the menu."""
+    out = _exec(
+        client,
+        "cat /conf/config.xml",
         timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
+        max_seconds,
+        "Could not read /conf/config.xml. The SSH user needs shell access.",
     )
-    try:
-        stdin, stdout, stderr = client.exec_command(
-            "iptables-save 2>/dev/null || sudo iptables-save 2>/dev/null",
-            timeout=timeout,
-        )
-        out = stdout.read().decode("utf-8", errors="ignore")
-        if not out.strip():
-            raise RuntimeError(
-                "iptables-save returned empty output — check permissions or "
-                "verify iptables is installed on the target host"
-            )
-        return out
-    finally:
-        client.close()
+    if "</pfsense>" not in out and "</opnsense>" not in out:
+        raise DeviceReadError("The pfSense config was cut off and was not audited.")
+    return out
 
 
-# ── nftables (Linux) ──────────────────────────────────────────────────────────
-
-
-def _pull_nftables(
-    host,
-    port,
-    username,
-    password,
-    timeout,
-    host_key_policy="warn",
-    pem_key_path=None,
-    pem_passphrase=None,
-):
-    """Pull nftables ruleset via SSH using nft list ruleset.
-
-    Tries the direct command first; falls back to sudo if needed.
-    """
-    _require_paramiko()
-    client = _make_client(
-        host,
-        port,
-        username,
-        password,
+def _pull_iptables(client, timeout: int, max_seconds: float) -> str:
+    """Needs root, or sudo without a password."""
+    return _exec(
+        client,
+        "iptables-save 2>/dev/null || sudo -n iptables-save 2>/dev/null",
         timeout,
-        host_key_policy,
-        pem_key_path,
-        pem_passphrase,
+        max_seconds,
+        "iptables-save failed. Check permissions and that iptables is installed.",
     )
-    try:
-        stdin, stdout, stderr = client.exec_command(
-            "nft list ruleset 2>/dev/null || sudo nft list ruleset 2>/dev/null",
-            timeout=timeout,
-        )
-        out = stdout.read().decode("utf-8", errors="ignore")
-        if not out.strip():
-            raise RuntimeError(
-                "nft list ruleset returned empty output — check permissions or "
-                "verify nftables is installed on the target host"
-            )
-        return out
-    finally:
-        client.close()
+
+
+def _pull_nftables(client, timeout: int, max_seconds: float) -> str:
+    """Needs root, or sudo without a password."""
+    return _exec(
+        client,
+        "nft list ruleset 2>/dev/null || sudo -n nft list ruleset 2>/dev/null",
+        timeout,
+        max_seconds,
+        "nft list ruleset failed. Check permissions and that nftables is installed.",
+    )
 
 
 # ── Main entrypoint ───────────────────────────────────────────────────────────
@@ -438,16 +284,19 @@ _SUFFIXES = {
     "paloalto": ".xml",
     "pfsense": ".xml",
 }
-_PULLERS = {
+_SHELL_PULLERS = {
     "asa": _pull_asa,
-    "ftd": _pull_ftd,
+    "ftd": _pull_asa,
     "fortinet": _pull_fortinet,
-    "iptables": _pull_iptables,
     "juniper": _pull_juniper,
-    "nftables": _pull_nftables,
     "paloalto": _pull_paloalto,
+}
+_EXEC_PULLERS = {
+    "iptables": _pull_iptables,
+    "nftables": _pull_nftables,
     "pfsense": _pull_pfsense,
 }
+SUPPORTED_VENDORS = frozenset(_SUFFIXES)
 
 
 def connect_and_pull(
@@ -461,6 +310,8 @@ def connect_and_pull(
     host_key_policy: str = "warn",
     pem_key_path: str | None = None,
     pem_passphrase: str | None = None,
+    enable_password: str = "",
+    max_seconds: int = 90,
 ):
     """
     Connect to a live device, pull its running config, and save to a temp file.
@@ -470,12 +321,14 @@ def connect_and_pull(
 
     *pem_key_path* — path to a PEM private key file for key-based auth.
     *pem_passphrase* — optional passphrase for the PEM key.
+    *enable_password* — Cisco only; the login password is used when empty.
+    *max_seconds* — longest the whole read may take.
     """
-    puller = _PULLERS.get(vendor)
-    if puller is None:
+    if vendor not in SUPPORTED_VENDORS:
         raise ValueError(f"Live SSH not supported for vendor: {vendor}")
 
-    content = puller(
+    _require_paramiko()
+    client = _make_client(
         host,
         int(port),
         username,
@@ -485,6 +338,15 @@ def connect_and_pull(
         pem_key_path,
         pem_passphrase,
     )
+    try:
+        if vendor in _SHELL_PULLERS:
+            channel = client.invoke_shell(width=511, height=1000)
+            shell = DeviceShell(channel, int(timeout), max_seconds)
+            content = _SHELL_PULLERS[vendor](shell, password, enable_password)
+        else:
+            content = _EXEC_PULLERS[vendor](client, int(timeout), max_seconds)
+    finally:
+        client.close()
 
     if not content or len(content.strip()) < 50:
         raise RuntimeError(

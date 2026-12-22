@@ -25,7 +25,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | Single-file audit | Implemented | Deterministic parser-backed audit of one uploaded config. |
 | Bulk audit | Implemented | Multiple uploaded configs audited independently; needs stronger bounds for large deployments. |
 | Live SSH audit | Implemented | Pulls running configs from supported platforms; one-time credentials are not stored. |
-| Scheduled SSH audit | Partial | Recurring audits exist with encrypted saved credentials; needs concurrency, timeout, and scheduler leadership hardening. |
+| Scheduled SSH audit | Implemented | One scheduler process with claimed runs, limited concurrency, read timeouts, and encrypted saved credentials. |
 | Audit history | Implemented | Stores audit summaries, findings, tags, activity, and report references. |
 | Activity/auth logging | Implemented | Records operational events; retention policy is deployment responsibility today. |
 | Modern audit PDFs | Implemented | HTML/CSS templates rendered through Playwright/Chromium. |
@@ -35,7 +35,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | CSV export | Implemented | Includes normalized columns where available. |
 | SARIF export | Implemented | Uses stable finding IDs when present; legacy findings remain supported. |
 | NormalizedFinding model | Partial | Model exists and newer checks use it; legacy string findings still appear. |
-| NormalizedRule model | Planned | Needed for scope-aware policy analysis and policy-as-code gates. |
+| NormalizedRule model | Partial | Real address and port ranges for ASA, FTD, Fortinet, and Palo Alto. Other vendors still use their own scope logic. |
 | Stable finding IDs | Partial | Present for many enriched findings; not universal. |
 | Evidence-backed vendor findings | Partial | Strongest in ASA and improving in Fortinet/Palo Alto; not complete everywhere. |
 | Cisco ASA/FTD depth | Partial | Primary near-term platform. ASA has object/object-group expansion and enriched findings; FTD needs continued depth. |
@@ -44,13 +44,12 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | Juniper/pfSense depth | Partial | Useful audit coverage exists; not the current top depth priority. |
 | Cloud firewall depth | Experimental | AWS/Azure/GCP are useful static checks but not the current depth priority. |
 | Scope-aware shadowing | Partial | Existing shadow checks catch useful cases but are not fully context-aware. |
-| Compliance checks | Partial | Currently partially implemented; run without license or legacy access state for supported framework/vendor combinations. |
-| Legacy compliance access gate | Removed | Compliance is treated as evidence mapping quality, not an unlock. |
+| Compliance checks | Partial | Currently partially implemented for supported framework/vendor combinations. |
 | OIDC SSO | Planned | First-class target. Local auth remains bootstrap/fallback. |
 | SAML SSO | Planned | Future roadmap after OIDC. |
 | Policy-as-code / CI gates | Implemented (v1) | `cashel gate` fails CI on a severity threshold or score floor with exit codes and a provenance-stamped JSON document. Richer intent rules depend on normalized findings/rules. |
 | Audit provenance | Implemented | Every archived audit and gate verdict records config SHA256, size, and engine version; surfaced in JSON and SARIF exports. |
-| Drift detection | Implemented (v1) | Scheduled audits compare against the previous archived audit for the same tag/vendor and fire an `audit.regression` webhook only when NEW HIGH+ findings appear. CLI equivalent: `cashel gate --baseline`. |
+| Drift detection | Implemented (v1) | Scheduled audits compare against the previous archived audit for the same tag/vendor and fire an `audit.regression` webhook when NEW HIGH+ findings appear. Schedules can also alert when a known finding rises to HIGH or CRITICAL. CLI equivalent: `cashel gate --baseline`. |
 | MSP-grade reporting | Planned | Needs better tenant/client presentation, retention controls, and evidence review workflows. |
 
 ## Vendor Maturity
@@ -69,7 +68,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 
 ## Compliance Direction
 
-Current compliance behavior is not the long-term contract. Compliance checks are partially implemented, but they are not gated by legacy license state.
+Current compliance behavior is not the long-term contract. Compliance checks are partially implemented.
 
 Long-term compliance should be data-driven:
 

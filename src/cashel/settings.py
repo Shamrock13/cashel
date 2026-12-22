@@ -6,6 +6,7 @@ Legacy plaintext passwords are transparently migrated on next save.
 
 import json
 import os
+import sqlite3
 
 from .crypto import encrypt, decrypt
 
@@ -14,7 +15,7 @@ _DEFAULT_SETTINGS_FILE = os.path.join(_DEFAULT_SETTINGS_DIR, "settings.json")
 SETTINGS_FILE = os.environ.get("SETTINGS_FILE", _DEFAULT_SETTINGS_FILE)
 
 # Valid values for enumerated security settings.
-VALID_SSH_KEY_POLICIES = ("warn", "strict", "auto_add")
+VALID_SSH_KEY_POLICIES = ("warn", "strict")
 VALID_ERROR_DETAIL = ("sanitized", "full")
 VALID_SYSLOG_PROTOCOLS = ("udp", "tcp")
 VALID_SYSLOG_FACILITIES = (
@@ -45,9 +46,8 @@ DEFAULTS: dict = {
     "smtp_tls": True,
     # ── Security — SSH ────────────────────────────────────────────────────────
     # Controls how unknown SSH host keys are handled for Live Connect audits.
-    # "warn"     → log a warning and proceed (default; balances usability + visibility)
-    # "strict"   → reject connections to hosts not in known_hosts (most secure)
-    # "auto_add" → silently accept any host key (insecure; lab use only)
+    # "warn"   → save the first key a host shows, refuse it if the key changes (default)
+    # "strict" → reject connections to hosts not in known_hosts (most secure)
     "ssh_host_key_policy": "warn",
     # ── Security — Webhooks ───────────────────────────────────────────────────
     # Comma-separated list of extra hostname suffixes allowed as webhook targets,
@@ -77,18 +77,37 @@ DEFAULTS: dict = {
 }
 
 
+def _login_expected() -> bool:
+    """Whether to ask for a login when the settings do not say.
+
+    The settings file can be lost, for example with a replaced container. Once
+    there are user accounts, that must not open Cashel to everyone.
+    """
+    from .user_store import has_users
+
+    try:
+        return has_users()
+    except sqlite3.Error:
+        return True
+
+
 def get_settings() -> dict:
     """Return current settings merged with defaults (so new keys always present)."""
     try:
         with open(SETTINGS_FILE) as f:
             data = json.load(f)
         merged = {**DEFAULTS, **{k: data[k] for k in DEFAULTS if k in data}}
+        if "auth_enabled" not in data:
+            merged["auth_enabled"] = _login_expected()
+        # Older versions could save "auto_add", which accepted any host key.
+        if merged["ssh_host_key_policy"] not in VALID_SSH_KEY_POLICIES:
+            merged["ssh_host_key_policy"] = "warn"
         # Decrypt smtp_password — stored encrypted, exposed in-process as plaintext
         if data.get("smtp_password_enc"):
             merged["smtp_password"] = decrypt(data["smtp_password_enc"])
         return merged
     except (FileNotFoundError, json.JSONDecodeError):
-        return dict(DEFAULTS)
+        return {**DEFAULTS, "auth_enabled": _login_expected()}
 
 
 def save_settings(data: dict) -> dict:
@@ -96,6 +115,8 @@ def save_settings(data: dict) -> dict:
     merged = {}
     for k, default in DEFAULTS.items():
         merged[k] = data.get(k, default)
+    if "auth_enabled" not in data:
+        merged["auth_enabled"] = get_settings()["auth_enabled"]
 
     # Validate enumerated fields before persisting.
     if merged["ssh_host_key_policy"] not in VALID_SSH_KEY_POLICIES:

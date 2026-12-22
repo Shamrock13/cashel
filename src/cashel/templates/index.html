@@ -260,6 +260,18 @@
                   </div>
                 </div>
 
+                {% if not demo_mode %}
+                <div class="field">
+                  <div>
+                    <div class="label">Software version <span class="opt-tag">optional</span></div>
+                    <div class="help">Used to look up published CVEs. Leave blank to read it from the config.</div>
+                  </div>
+                  <div class="ctrl">
+                    <input class="input" type="text" name="software_version" placeholder="9.18(4)22, 7.4.4, 11.1.4-h7&hellip;" autocomplete="off" maxlength="40" aria-label="Software version" />
+                  </div>
+                </div>
+                {% endif %}
+
                 <!-- Options as toggle pills -->
                 <div class="field">
                   <div>
@@ -318,6 +330,7 @@
               <div class="summary-grid" id="summaryGrid"></div>
               <div id="findingsList"></div>
               <div id="findingsPagination" class="findings-pagination hidden"></div>
+              <div id="advisoryCard" class="hidden"></div>
               <div class="actions-row">
                 <div class="report-row hidden" id="pdfRow">
                   <a id="pdfViewLink" class="btn-primary" href="#" target="_blank" rel="noopener">View Report</a>
@@ -725,6 +738,7 @@
               <div class="ctrl">
                 <input class="input" type="text" id="connUser" name="username" placeholder="Username" autocomplete="off" />
                 <input class="input" type="password" id="connPass" name="password" placeholder="Password" autocomplete="current-password" />
+                <input class="input" type="password" id="connEnablePass" name="enable_password" placeholder="Enable password (optional)" autocomplete="new-password" title="Cisco only. Leave blank to reuse the login password." />
                 <label for="connPemKey" class="file-field empty hidden" id="connPemGroup">
                   <div>
                     <div class="fname">No key selected</div>
@@ -760,6 +774,7 @@
         <div class="summary-grid" id="connSummaryGrid"></div>
         <div id="connFindingsList"></div>
         <div id="connFindingsPagination" class="findings-pagination hidden"></div>
+        <div id="connAdvisoryCard" class="hidden"></div>
         <div class="remediation-row hidden" id="connRemediationRow">
           <button id="connRemediationPlanBtn" class="btn-primary btn-remediation">View Remediation Plan</button>
         </div>
@@ -958,6 +973,7 @@
           <span><strong>Read-only demo view</strong> &mdash; Sample schedules are shown below. Creating, editing, and deleting schedules is disabled in demo mode.</span>
         </div>
         {% endif %}
+        <div id="schedulerStatus" style="margin-bottom:12px"></div>
         <div id="schedulesList" class="schedules-list">
         </div>
       </div>
@@ -1028,6 +1044,7 @@
               <div class="ctrl">
                 <input class="input" type="text" id="schedUser" name="username" placeholder="Username" autocomplete="off" required />
                 <input class="input" type="password" id="schedPass" name="password" placeholder="leave blank to keep existing" autocomplete="new-password" />
+                <input class="input" type="password" id="schedEnablePass" name="enable_password" placeholder="Enable password (optional)" autocomplete="new-password" title="Cisco only. Leave blank to reuse the login password, or to keep the saved one when editing." />
               </div>
             </div>
             <div class="field triple">
@@ -1079,6 +1096,11 @@
                   <input type="checkbox" id="schedNotifyFinding" />
                   <span class="mark"></span>
                   Alert on HIGH findings
+                </label>
+                <label class="tgl" id="schedNotifyEscalationToggle">
+                  <input type="checkbox" id="schedNotifyEscalation" />
+                  <span class="mark"></span>
+                  Alert when a known finding gets worse
                 </label>
                 <label class="tgl" id="schedNotifyErrorToggle">
                   <input type="checkbox" id="schedNotifyError" />
@@ -1185,6 +1207,13 @@
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8a6 6 0 1 1 12 0"/><path d="M5 8a3 3 0 1 1 6 0"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><line x1="8" y1="9" x2="8" y2="14.5"/><line x1="5.5" y1="14.5" x2="10.5" y2="14.5"/></svg>
             Webhooks
           </a>
+
+          {% if not demo_mode %}
+          <a data-pane="advisories" href="#">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l6.5 12h-13L8 2z"/><line x1="8" y1="6.5" x2="8" y2="10"/><circle cx="8" cy="12" r="0.5" fill="currentColor"/></svg>
+            Advisories
+          </a>
+          {% endif %}
         </nav>
         {% endif %}
 
@@ -1493,9 +1522,8 @@
                 </div>
                 <div class="ctrl">
                   <select class="select" id="setting-ssh-host-key-policy">
-                    <option value="warn">Warn - log and continue</option>
+                    <option value="warn">Pin - trust first key, refuse changes</option>
                     <option value="strict">Strict - reject unknown</option>
-                    <option value="auto_add">Auto-add (lab only)</option>
                   </select>
                 </div>
               </div>
@@ -1646,6 +1674,23 @@
             </div>
           </div>
 
+          {% if not demo_mode %}
+          <!-- Advisories pane -->
+          <div class="settings-pane" id="spane-advisories">
+            <h2>Advisories</h2>
+            <p class="section-desc">Cashel compares the software version of Cisco ASA, Cisco FTD, FortiGate and Palo Alto firewalls with published CVEs. The comparison happens on this server. Your configs and versions are never sent anywhere.</p>
+            <p id="advStatus" role="status">Loading&hellip;</p>
+            <div class="alert alert-error hidden" id="advStatusError" role="alert"></div>
+            <div class="adv-actions">
+              <button type="button" class="btn-primary" id="advRefreshBtn">Update now</button>
+              <label class="btn-outline" for="advImportFile">Import file</label>
+              <input type="file" id="advImportFile" accept=".gz" hidden />
+              <a class="btn-outline hidden" id="advExportBtn" href="/advisories/export" download>Export file</a>
+            </div>
+            <p class="section-desc">For a server without internet access, export the file from a server that has it and import it here.</p>
+          </div>
+          {% endif %}
+
           <!-- Webhooks pane -->
           <div class="settings-pane" id="spane-webhooks">
             <h2>Webhooks</h2>
@@ -1740,14 +1785,6 @@
                         <option value="low">Low findings</option>
                         <option value="total">Total findings</option>
                       </optgroup>
-                      <optgroup label="Compliance (%)">
-                        <option value="pci">PCI-DSS</option>
-                        <option value="cis">CIS</option>
-                        <option value="nist">NIST</option>
-                        <option value="hipaa">HIPAA</option>
-                        <option value="soc2">SOC2</option>
-                        <option value="stig">STIG</option>
-                      </optgroup>
                     </select>
                   </div>
                 </div>
@@ -1788,12 +1825,19 @@
 
   <!-- Footer -->
   <footer class="foot">
-    <span>Cashel v2.1.0</span>
+    <span>Cashel v{{ cashel_version }}</span>
     <span>© 2026 Cashel Security</span>
   </footer>
 
   </div><!-- /.shell -->
 
+  <div class="modal-overlay hidden" id="advisoryModal" role="dialog" aria-modal="true" aria-label="Software advisories">
+    <div class="modal">
+      <button class="modal-close" id="advisoryModalClose" aria-label="Close">&times;</button>
+      <div id="advisoryModalBody"></div>
+    </div>
+  </div>
+  <script nonce="{{ g.csp_nonce }}" src="{{ static_asset('advisories.js') }}"></script>
   <script nonce="{{ g.csp_nonce }}">
   // ═══════════════════════════════════════════════════════════════ THEME ══
   const html = document.documentElement;
@@ -2145,14 +2189,15 @@
     } catch (_) {}
     const stripped = text.trim();
     if (stripped.startsWith("<")) {
-      if (/<pfsense[\s>]/i.test(stripped) || (/<filter[\s>]/i.test(stripped) && /<rule[\s>]/i.test(stripped))) return "pfsense";
+      if (/<pfsense[\s>]/i.test(stripped)) return "pfsense";
+      if (!/<config[\s>]/i.test(stripped) && /<filter[\s>]/i.test(stripped) && /<rule[\s>]/i.test(stripped)) return "pfsense";
       if (/<devices[\s>]/i.test(stripped) || /<vsys[\s>]/i.test(stripped) || /<rulebase[\s>]/i.test(stripped)) return "paloalto";
     }
     if (lower.includes("config firewall policy") && lower.includes("set srcintf") && lower.includes("set dstintf")) return "fortinet";
     if (lower.includes("access-control-policy") || lower.includes("firepower threat defense") || lower.includes("intrusion-policy")) return "cisco";
     if ((lower.includes("from-zone") || lower.includes("to-zone")) && lower.includes("set security")) return "juniper";
-    if (/\btable\b.*\bchain\b/s.test(lower) || lower.includes("type filter hook input")) return "nftables";
-    if (/^\*filter/m.test(lower) || /^-A\s+\w+/m.test(lower)) return "iptables";
+    if (/\btable\s+\w+\s+\w+\s*\{|\bchain\s+\w+\s*\{/.test(lower) || lower.includes("type filter hook input")) return "nftables";
+    if (/^\*filter/m.test(lower) || /^-a\s+\w+/m.test(lower)) return "iptables";
     if (lower.includes("access-list") && (lower.includes(" permit ") || lower.includes(" deny "))) return "cisco";
     return null;
   }
@@ -2199,7 +2244,7 @@
       if (detected) { vendorSel.value = detected; syncComplianceSelector(); }
     };
     reader.onerror = () => { console.error("Failed to read config file for vendor detection"); };
-    reader.readAsText(file.slice(0, 32768));
+    reader.readAsText(file);
   });
 
   // Drag-drop on file-field
@@ -2628,6 +2673,11 @@
     document.getElementById("detectedVendorTag").classList.add("hidden");
   }
 
+  function showAdvisories(cardId, data) {
+    CashelAdvisories.render(document.getElementById(cardId), data.advisories, data.archive_id,
+      next => { data.advisories = next; });
+  }
+
   function renderResults(data) {
     document.getElementById("resultsSection").classList.remove("hidden");
 
@@ -2645,7 +2695,9 @@
       const s = data.summary || {};
       const parts = [];
       if (vendor)          parts.push("Detected <b>" + vendor + "</b>.");
-      if (total > 0)       parts.push(total + " finding" + (total === 1 ? "" : "s") + " across " + [s.critical > 0 && "Critical", s.high > 0 && "High", s.medium > 0 && "Medium"].filter(Boolean).join(", ") + ".");
+      if (s.status === "incomplete") parts.push("<b>Audit incomplete.</b> This config was not read in full, so it has no score.");
+      const levels = [s.critical > 0 && "Critical", s.high > 0 && "High", s.medium > 0 && "Medium", s.low > 0 && "Low"].filter(Boolean).join(", ");
+      if (total > 0)       parts.push(total + " finding" + (total === 1 ? "" : "s") + (levels ? " across " + levels : "") + ".");
       else                 parts.push("No findings — config looks clean.");
       descEl.innerHTML = parts.join(" ");
     }
@@ -2684,6 +2736,7 @@
     else { document.getElementById("archiveRow").classList.add("hidden"); }
 
     lastAuditData = data;
+    showAdvisories("advisoryCard", data);
     addRecentRun(data);
     document.getElementById("exportRow").classList.remove("hidden");
 
@@ -2723,13 +2776,14 @@
   function exportJSON() {
     if (!lastAuditData) return;
     const payload = {
-      tool: "Cashel", version: "2.1.0",
+      tool: "Cashel", version: "{{ cashel_version }}",
       filename:  lastAuditData.filename  || "",
       vendor:    lastAuditData.vendor    || "",
       timestamp: new Date().toISOString(),
       summary:   lastAuditData.summary   || {},
       findings:  lastAuditData.enriched_findings || lastAuditData.findings || [],
     };
+    if (lastAuditData.advisories) payload.advisories = lastAuditData.advisories;
     _downloadBlob(JSON.stringify(payload, null, 2), _exportBasename() + "_cashel.json", "application/json");
   }
 
@@ -2796,10 +2850,11 @@
       version: "2.1.0",
       "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
       runs: [{
-        tool: {driver: {name:"Cashel", version:"2.1.0", informationUri:"https://github.com/Shamrock13/cashel", rules: Object.values(seenRules)}},
+        tool: {driver: {name:"Cashel", version:"{{ cashel_version }}", informationUri:"https://github.com/Shamrock13/cashel", rules: Object.values(seenRules)}},
         results,
       }],
     };
+    if (lastAuditData.advisories) sarif.runs[0].properties = {advisories: lastAuditData.advisories};
     _downloadBlob(JSON.stringify(sarif, null, 2), _exportBasename() + "_cashel.sarif", "application/json");
   }
 
@@ -3044,6 +3099,7 @@
     connFindings = data.enriched_findings || (data.findings || []).map(f => ({ message: f, category: null, remediation: null }));
     connFindingPager.page = 1;
     renderConnectFindingsPage();
+    showAdvisories("connAdvisoryCard", data);
     const connArchiveRow = document.getElementById("connArchiveRow");
     if (data.archive_id) connArchiveRow.classList.remove("hidden");
     else connArchiveRow.classList.add("hidden");
@@ -3137,8 +3193,10 @@
           <span class="sev-chip high" title="High">${hi}</span>
           <span class="sev-chip med" title="Medium">${med}</span>
           <span class="sev-chip total" title="Total">${tot}</span>
+          ${CashelAdvisories.historyChip(e.advisories)}
         </div>
         <div class="history-actions">
+          ${["asa", "ftd", "fortinet", "paloalto"].includes(e.vendor) ? `<button class="btn-outline btn-sm" data-advisories="${escHtml(e.id)}">Advisories</button>` : ""}
           <button class="btn-outline btn-sm" data-rem-archive="${escHtml(e.id)}" title="View Remediation Plan">Remediation</button>
           <a class="btn-outline btn-sm" href="/archive/${escHtml(e.id)}/export?fmt=json"  download title="Download JSON">JSON</a>
           ${(userRole === 'admin' || userRole === 'auditor')
@@ -3221,6 +3279,12 @@
     if (deleteBtn) {
       await fetch("/archive/" + deleteBtn.dataset.delete, { method: "DELETE" });
       await loadHistory();
+      return;
+    }
+
+    const advBtn = e.target.closest("[data-advisories]");
+    if (advBtn) {
+      await CashelAdvisories.openArchived(advBtn.dataset.advisories);
       return;
     }
 
@@ -3369,7 +3433,11 @@
         ${data.new_findings.map(f => `<div class="diff-line rem">${escHtml(f)}</div>`).join("")}
         </div>
       ` : ""}
-      ${!data.resolved_findings.length && !data.new_findings.length ? `
+      ${(data.escalated_findings || []).length ? `
+        <div class="diff-group"><h4>&#9650; Got Worse (${data.escalated_findings.length})</h4>
+        ${data.escalated_findings.map(f => `<div class="diff-line rem">${escHtml(f)}</div>`).join("")}
+        </div>` : ""}
+      ${!data.resolved_findings.length && !data.new_findings.length && !(data.escalated_findings || []).length ? `
         <div class="finding finding-pass">[PASS] No change in findings between the two audits.</div>
       ` : ""}`;
   }
@@ -3518,11 +3586,18 @@
     if (s.nist_high   || s.nist_medium)  { items.push({ label:"NIST High",   value:s.nist_high,   numMod:"", filter:"compliance"}); items.push({ label:"NIST Med",    value:s.nist_medium,  numMod:"", filter:"compliance"}); }
     if (s.pci_high    || s.pci_medium)   { items.push({ label:"PCI High",    value:s.pci_high,    numMod:"", filter:"compliance"}); items.push({ label:"PCI Med",     value:s.pci_medium,   numMod:"", filter:"compliance"}); }
     if (s.soc2_high   || s.soc2_medium)  { items.push({ label:"SOC2 High",   value:s.soc2_high,   numMod:"", filter:"compliance"}); items.push({ label:"SOC2 Med",    value:s.soc2_medium,  numMod:"", filter:"compliance"}); }
+    if (s.low) items.splice(3, 0, { label: "Low", value: s.low, numMod: "", filter: "low" });
+    let notice = "";
+    if (s.status === "incomplete") {
+      const reasons = (s.incomplete_reasons || []).join(" ");
+      notice = `<div class="alert alert-error" role="alert"><strong>Audit incomplete, no score given.</strong> ${escHtml(reasons)}</div>`;
+      items.push({ label: "Score", value: "None", numMod: "crit", filter: "", featured: true });
+    }
     if (s.score !== undefined && s.score !== null) {
       const scoreMod = s.score >= 80 ? "ok" : s.score >= 50 ? "med" : "crit";
       items.push({ label: "Score /100", value: s.score, numMod: scoreMod, filter: "", featured: true });
     }
-    return `<div class="stats">${items.map(i =>
+    return `${notice}<div class="stats">${items.map(i =>
       `<div class="stat${i.featured ? " featured" : ""}" data-filter="${i.filter}" title="Click to filter">
          <div class="lbl">${i.label}</div><div class="num${i.numMod ? " " + i.numMod : ""}">${i.value}${i.label === "Score /100" ? '<span style="color: var(--ink-3); font-weight: 300; font-size: 20px;"> / 100</span>' : ""}</div>
        </div>`
@@ -3624,11 +3699,13 @@
 
   function findingClass(f) {
     const msg = findingText(f);
-    if (msg.includes("[CRITICAL]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "crit";
-    if (msg.includes("[HIGH]")   && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "high";
-    if (msg.includes("[MEDIUM]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "med";
-    if (msg.match(/PCI-HIGH|CIS-HIGH|NIST-HIGH|HIPAA-HIGH|SOC2-HIGH|STIG-CAT-I\]/))   return "compliance-high";
-    if (msg.match(/PCI-MEDIUM|CIS-MEDIUM|NIST-MEDIUM|HIPAA-MEDIUM|SOC2-MEDIUM|STIG-CAT-II\]|STIG-CAT-III\]/)) return "compliance-med";
+    if (msg.includes("[ERROR]")) return "crit";
+    // Only the tag at the start counts: a rule can be named "PCI-WEB".
+    const tag = (msg.match(/^\s*\[([A-Z0-9-]+)\]/) || [])[1] || "";
+    const severity = { CRITICAL: "crit", HIGH: "high", MEDIUM: "med", LOW: "low" }[tag];
+    if (severity) return severity;
+    if (tag === "STIG-CAT-I" || tag.endsWith("-HIGH")) return "compliance-high";
+    if (tag.startsWith("STIG-CAT-") || tag.endsWith("-MEDIUM")) return "compliance-med";
     return "";
   }
 
@@ -3639,6 +3716,8 @@
     hygiene:    { label: "Hygiene",     cls: "cat-hygiene" },
     redundancy: { label: "Redundancy",  cls: "cat-redundancy" },
     compliance: { label: "Compliance",  cls: "cat-compliance" },
+    parse:      { label: "Incomplete",  cls: "cat-exposure" },
+    coverage:   { label: "Coverage",    cls: "cat-hygiene" },
   };
 
   function buildFindingHTML(f) {
@@ -3763,7 +3842,8 @@
           <div class="alert alert-error" style="margin:0.5rem 0 0">${escHtml(r.error || "Unknown error")}</div>
         </div>`;
       }
-      const scoreVal = s.score !== undefined ? s.score : "—";
+      const incomplete = s.status === "incomplete";
+      const scoreVal = s.score ?? "—";
       const findingsCount = (r.enriched_findings || r.findings || []).length;
       return `<div class="bulk-item">
         <div class="bulk-item-head">
@@ -3775,12 +3855,13 @@
               <span class="sev-chip high" title="High">${s.high||0}H</span>
               <span class="sev-chip med" title="Medium">${s.medium||0}M</span>
               <span class="sev-chip total" title="Total">${s.total||0} Total</span>
+              ${CashelAdvisories.historyChip(r.advisories)}
             </div>
           </div>
           <div class="bulk-score-stack">
             <div class="bulk-score-line">
-              <div class="score-big">${scoreVal}<span>/100</span></div>
-              <span class="bulk-status-badge badge-ok">OK</span>
+              <div class="score-big">${scoreVal}<span>${incomplete ? "" : "/100"}</span></div>
+              <span class="bulk-status-badge ${incomplete ? "badge-fail" : "badge-ok"}">${incomplete ? "Incomplete" : "OK"}</span>
             </div>
             <div class="bulk-actions">
               <button class="btn-outline btn-sm bulk-results-btn" data-result-idx="${i}">View Results</button>
@@ -3818,7 +3899,25 @@
   // ══════════════════════════════════════════════════════ SCHEDULES ══
   let schedulesData = [];
 
+  async function loadSchedulerStatus() {
+    const el = document.getElementById("schedulerStatus");
+    if (!el) return;
+    try {
+      const res = await fetch("/schedules/status");
+      const s = await res.json();
+      const good = s.last_successful_run_at
+        ? new Date(s.last_successful_run_at + "Z").toLocaleString() : "none yet";
+      el.className = s.scheduler_running ? "text-muted" : "alert alert-error";
+      el.textContent = s.scheduler_running
+        ? `Scheduler running, checked in ${s.heartbeat_age_seconds}s ago. Last successful run: ${good}.`
+        : `Scheduler is not running, so scheduled audits will not start. Last successful run: ${good}.`;
+    } catch (_) {
+      el.textContent = "";
+    }
+  }
+
   async function loadSchedules() {
+    if (!DEMO_MODE) loadSchedulerStatus();
     try {
       const res = await fetch("/schedules");
       schedulesData = await res.json();
@@ -3843,7 +3942,7 @@
       const freq    = escHtml(FREQ_LABELS[s.frequency] || s.frequency);
       const vendor  = VENDOR_LABELS[s.vendor]  || s.vendor;
       const comp    = COMP_LABELS[s.compliance||""] || s.compliance || "—";
-      const lastRun = s.last_run ? new Date(s.last_run).toLocaleString() : "Never";
+      const lastRun = s.last_run ? new Date(s.last_run.replace(/Z?$/, "Z")).toLocaleString() : "Never";
       const lastSt  = s.last_status === "ok"    ? `<span class="activity-ok">OK</span>` :
                       s.last_status === "error"  ? `<span class="activity-fail">Error</span>` : "—";
       const _dow  = escHtml(DOW_LABELS[s.day_of_week] || s.day_of_week);
@@ -3896,6 +3995,7 @@
     document.getElementById("schedPort").value         = s.port || 22;
     document.getElementById("schedUser").value         = s.username || "";
     document.getElementById("schedPass").value         = "";  // never pre-fill password
+    document.getElementById("schedEnablePass").value   = "";
     document.getElementById("schedTag").value          = s.tag || "";
     document.getElementById("schedCompliance").value   = s.compliance || "";
     document.getElementById("schedFrequency").value    = s.frequency || "daily";
@@ -3906,6 +4006,7 @@
     document.getElementById("schedNotifyCritical").checked  = !!s.notify_on_critical;
     document.getElementById("schedNotifyFinding").checked   = !!s.notify_on_finding;
     document.getElementById("schedNotifyError").checked     = !!s.notify_on_error;
+    document.getElementById("schedNotifyEscalation").checked = !!s.notify_on_escalation;
     document.getElementById("schedSlackWebhook").value      = s.notify_slack_webhook || "";
     document.getElementById("schedTeamsWebhook").value      = s.notify_teams_webhook || "";
     document.getElementById("schedNotifyEmail").value       = s.notify_email || "";
@@ -3921,7 +4022,7 @@
   }
 
   function syncScheduleTogglePills() {
-    ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyError"].forEach(id => {
+    ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyEscalation", "schedNotifyError"].forEach(id => {
       const input = document.getElementById(id);
       input?.closest(".tgl")?.classList.toggle("on", !!input.checked);
     });
@@ -3952,7 +4053,7 @@
     toggleScheduleFreqFields(this.value);
   });
 
-  ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyError"].forEach(id => {
+  ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyEscalation", "schedNotifyError"].forEach(id => {
     document.getElementById(id)?.addEventListener("change", syncScheduleTogglePills);
   });
   ["schedTargetSlack", "schedTargetTeams", "schedTargetEmail"].forEach(id => {
@@ -4004,12 +4105,15 @@
       notify_on_critical:   document.getElementById("schedNotifyCritical").checked,
       notify_on_finding:    document.getElementById("schedNotifyFinding").checked,
       notify_on_error:      document.getElementById("schedNotifyError").checked,
+      notify_on_escalation: document.getElementById("schedNotifyEscalation").checked,
       notify_slack_webhook: document.getElementById("schedTargetSlack").checked ? document.getElementById("schedSlackWebhook").value.trim() : "",
       notify_teams_webhook: document.getElementById("schedTargetTeams").checked ? document.getElementById("schedTeamsWebhook").value.trim() : "",
       notify_email:         document.getElementById("schedTargetEmail").checked ? document.getElementById("schedNotifyEmail").value.trim() : "",
     };
     const pass = document.getElementById("schedPass").value;
     if (pass) payload.password = pass;
+    const enablePass = document.getElementById("schedEnablePass").value;
+    if (enablePass) payload.enable_password = enablePass;
 
     try {
       const url    = schedId ? "/schedules/" + schedId : "/schedules";
@@ -4156,6 +4260,7 @@
     if (id === 'webhooks') {
       loadWebhooks();
     }
+    if (id === 'advisories') CashelAdvisories.loadStatus();
   }
 
   document.querySelectorAll(".settings-nav a[data-pane]").forEach(link => {

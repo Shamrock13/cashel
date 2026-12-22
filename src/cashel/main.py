@@ -3,11 +3,13 @@ import sys
 
 import typer
 from pathlib import Path
+from . import __version__
 from .reporter import generate_report
 from .audit_engine import (
     _build_summary,
     _finding_msg,
     run_compliance_checks,
+    audit_problems,
     run_vendor_audit,
 )
 
@@ -35,14 +37,17 @@ def _resolve_vendor(vendor: str | None, file: str) -> str:
         if vendor not in _VALID_VENDORS:
             typer.echo(f"Unknown vendor: {vendor}. Use: {', '.join(_VALID_VENDORS)}")
             raise typer.Exit(1)
-        return vendor
-    from ._vendor_helpers import detect_vendor
+        if vendor != "asa":
+            return vendor
+    from ._vendor_helpers import detect_vendor, resolve_vendor
 
     try:
         content = Path(file).read_text(errors="replace")
     except OSError as exc:
         typer.echo(f"Cannot read file: {exc}", err=True)
         raise typer.Exit(1)
+    if vendor:  # FTD configs look like ASA; the web app sorts them the same way
+        return resolve_vendor(vendor, content, file) or vendor
     detected = detect_vendor(content, Path(file).name)
     if not detected or detected not in _VALID_VENDORS:
         typer.echo(
@@ -76,7 +81,7 @@ def audit(
     """Cashel - Firewall configuration auditing tool"""
 
     if not file:
-        typer.echo("Cashel v2.1.0")
+        typer.echo(f"Cashel v{__version__}")
         typer.echo("Usage: python3 src/cashel/main.py --file config.txt --vendor asa")
         raise typer.Exit()
 
@@ -95,7 +100,7 @@ def audit(
     from .fidelity import vendor_fidelity
 
     fid = vendor_fidelity(vendor)
-    typer.echo(f"\nCashel v2.1.0 — Starting audit of {file} ({vendor})")
+    typer.echo(f"\nCashel v{__version__} — Starting audit of {file} ({vendor})")
     typer.echo(
         f"Parser fidelity: {fid['maturity']} (enrichment: {fid['enrichment']})\n"
     )
@@ -121,6 +126,11 @@ def audit(
 
     s = _build_summary(findings)
     typer.echo("\n--- Audit Summary ---")
+    if s["status"] == "incomplete":
+        typer.echo("AUDIT INCOMPLETE: this config was not read in full, so no score.")
+    else:
+        typer.echo(f"Score:                 {s['score']}/100")
+    typer.echo(f"Critical Severity:     {s['critical']}")
     typer.echo(f"High Severity:         {s['high']}")
     typer.echo(f"Medium Severity:       {s['medium']}")
     if s["pci_high"] or s["pci_medium"]:
@@ -172,6 +182,11 @@ def gate(
         "-b",
         help="Approved baseline config; the severity gate then applies only to NEW findings",
     ),
+    fail_on_escalation: bool = typer.Option(
+        False,
+        "--fail-on-escalation",
+        help="With --baseline, also fail when a known finding rises to the --fail-on severity",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable gate result to stdout"
     ),
@@ -207,6 +222,13 @@ def gate(
 
     findings = _audit(file)
     baseline_findings = _audit(baseline) if baseline else None
+    if baseline_findings is not None and audit_problems(baseline_findings):
+        typer.echo(
+            f"Baseline could not be read in full: {baseline}. "
+            + "; ".join(audit_problems(baseline_findings)),
+            err=True,
+        )
+        raise typer.Exit(2)
 
     try:
         result = evaluate_gate(
@@ -214,6 +236,7 @@ def gate(
             fail_on=fail_on,
             min_score=min_score,
             baseline_findings=baseline_findings,
+            fail_on_escalation=fail_on_escalation,
         )
     except ValueError as exc:
         typer.echo(str(exc), err=True)
@@ -239,7 +262,7 @@ def gate(
             f"Parser fidelity: {fid['maturity']} (enrichment: {fid['enrichment']})"
         )
         typer.echo(
-            f"Score: {result['score']}  "
+            f"Score: {'none (audit incomplete)' if result['score'] is None else result['score']}  "
             f"critical:{c['critical']} high:{c['high']} "
             f"medium:{c['medium']} low:{c['low']} info:{c['info']}"
         )
@@ -247,8 +270,14 @@ def gate(
             b = result["baseline"]
             typer.echo(
                 f"Baseline: {baseline} — "
-                f"{b['new_count']} new, {b['resolved_count']} resolved"
+                f"{b['new_count']} new, {b['resolved_count']} resolved, "
+                f"{b['escalated_count']} worse"
             )
+            for change in b["escalated_findings"]:
+                typer.echo(
+                    f"WORSE [{change['from']} to {change['to']}] "
+                    f"{_finding_msg(change['finding'])}"
+                )
         for v in result["violations"]:
             typer.echo(f"VIOLATION [{v['rule']}] {v['message']}")
         typer.echo("GATE: PASS" if result["passed"] else "GATE: FAIL")

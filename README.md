@@ -34,7 +34,8 @@ Implemented today:
 - `cashel gate` CI policy gate: severity thresholds, score floors, baseline regression gating, provenance-stamped JSON output
 - Audit provenance (config SHA256 + engine version) on archived audits and in JSON/SARIF exports
 - Machine-readable parser fidelity registry (`GET /api/v1/vendors`)
-- Drift detection: scheduled audits emit an `audit.regression` webhook on new HIGH+ findings
+- Drift detection: scheduled audits emit an `audit.regression` webhook on new HIGH+ findings, and optionally when a known finding gets worse
+- Software advisories: ASA, FTD, FortiOS and PAN-OS versions compared with CVE Program records and the CISA known exploited list, updated daily or imported offline ([docs/advisories.md](docs/advisories.md))
 
 Partially implemented:
 
@@ -54,7 +55,6 @@ Planned:
 
 Deprecated / under review:
 
-- Legacy commercial compliance messaging
 - Treating all supported vendors as equal maturity
 
 ---
@@ -84,7 +84,6 @@ Full list of current checks: [docs/checks.md](docs/checks.md)
 - Compliance mappings are still partial and should be treated as evidence-oriented checks rather than certification readiness.
 - SSO/OIDC is documented as the target model but is not implemented yet.
 - SQLite is appropriate for lightweight self-hosted deployments, but it is not a horizontally scalable database.
-- Multi-worker deployments can duplicate scheduler execution unless external locking or a single scheduler process is used.
 - PDF generation can be CPU and memory intensive because it starts Chromium.
 - Bulk audits run in request/response paths today and should be bounded for large deployments.
 - Uploaded configs, generated reports, evidence bundles, and scheduled SSH credentials are sensitive and must be protected like production network documentation.
@@ -195,9 +194,8 @@ Operational considerations:
 - PDF generation is CPU/memory heavy because it uses Chromium.
 - Bulk audits should be bounded by upload count, file size, and request timeout.
 - Scope-aware shadow analysis can become expensive without caching/memoization.
-- Scheduled SSH audits need concurrency limits, timeouts, retries, and backoff.
 - SQLite has write-concurrency limits.
-- Multi-worker deployments should run one scheduler or use leader election/locking.
+- Scheduled audits run in one separate process, whatever the web worker count.
 - Reports and evidence bundles should have a retention policy.
 
 Recommended starting points:
@@ -207,35 +205,13 @@ Recommended starting points:
 | Max upload size | 25 MB per file unless you have tested larger policies |
 | Audit timeout | 60-120 seconds per request |
 | PDF timeout | `CASHEL_PDF_TIMEOUT_MS=30000` to `60000` |
-| Scheduled audit concurrency | 1-3 concurrent SSH audits |
-| Worker count | 1 for small hosts; scale only after scheduler behavior is controlled |
+| Scheduled audit concurrency | Fixed at 3 concurrent SSH audits |
+| Worker count | 1 for small hosts, 2 or more otherwise |
 | Report retention | 30-90 days, shorter for highly sensitive environments |
 | Storage | Persistent volume for DB, reports, uploads, and keys |
 | Backups | SQLite plus `CASHEL_KEY_FILE` together |
 
 More detail: [docs/performance.md](docs/performance.md) and [docs/operations.md](docs/operations.md).
-
----
-
-## Licensing Direction
-
-Cashel is MIT licensed. Compliance checks are not gated by a license or legacy access state; they run when a supported framework is selected and the selected vendor has current compliance mappings.
-
-Current behavior:
-
-- Hygiene audits run without a license.
-- Compliance checks run without a license for supported framework/vendor combinations.
-- Demo mode is a hosted sample/runtime behavior, not a licensing bypass.
-- Legacy license activation/deactivation routes and UI copy have been removed.
-
-Preferred direction:
-
-- Treat compliance as a data-quality and evidence-mapping problem, not an unlock.
-- Make compliance controls data-driven and mapped to stable finding IDs.
-- Include evidence, affected object/rule, remediation, verification, and status in compliance exports.
-- Remove stale sales links and commercial-feature claims from product docs and UI.
-
-Tracking docs: [docs/product-contract.md](docs/product-contract.md)
 
 ---
 
@@ -247,7 +223,7 @@ Current behavior:
 
 - Supported framework labels include CIS, DISA STIG, HIPAA, NIST, PCI-DSS, and SOC2.
 - Current checks map some findings to framework-style labels.
-- Compliance checks run without legacy license state.
+- Every check is available to every user.
 
 Future behavior:
 
@@ -288,7 +264,7 @@ The Docker build installs Playwright Chromium for PDF generation. First builds c
 
 ### Local Python
 
-Requirements: Python 3.9+.
+Requirements: Python 3.11+.
 
 ```bash
 git clone https://github.com/Shamrock13/cashel.git
@@ -328,7 +304,7 @@ CLI reference: [docs/cli.md](docs/cli.md)
 | Live Connect | Pull and audit running configs over SSH |
 | History | Browse saved audits, compare previous runs, and view trends |
 | Schedules | Manage recurring SSH audits and alert behavior |
-| Settings | Configure auth, email, security settings, syslog, webhooks, alert thresholds, and app preferences |
+| Settings | Configure auth, email, security settings, syslog, webhooks, alert thresholds, advisory data, and app preferences |
 
 ---
 
@@ -360,13 +336,13 @@ python3 -m pytest tests/ -q
 git diff --check
 ```
 
-Current version in `pyproject.toml`: **2.0.0**.
+The version number is set in `src/cashel/__init__.py`.
 
 ---
 
 ## License
 
-Cashel is released under the MIT License.
+Cashel is free and open source, released under the [MIT License](LICENSE).
 
 ---
 

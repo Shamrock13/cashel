@@ -12,11 +12,8 @@ from cashel.schedule_store import (
     delete_schedule,
     ScheduleValidationError,
 )
-from cashel.scheduler_runner import (
-    reload_job,
-    run_now as scheduler_run_now,
-    scheduler_available,
-)
+from cashel.schedule_runs import heartbeat_age, scheduler_running
+from cashel.scheduler_runner import run_now as scheduler_run_now
 
 schedules_bp = Blueprint("schedules", __name__)
 
@@ -116,7 +113,6 @@ def schedules_create():
         schedule = create_schedule(data)
     except ScheduleValidationError as exc:
         return jsonify({"error": str(exc)}), 400
-    reload_job(schedule["id"], get_schedule(schedule["id"], include_password=True))
     return jsonify(schedule), 201
 
 
@@ -140,7 +136,6 @@ def schedules_update(schedule_id):
         return jsonify({"error": str(exc)}), 400
     if not schedule:
         return jsonify({"error": "Not found"}), 404
-    reload_job(schedule_id, get_schedule(schedule_id, include_password=True))
     return jsonify(schedule)
 
 
@@ -150,8 +145,6 @@ def schedules_delete(schedule_id):
     if DEMO_MODE:
         return jsonify({"error": "Schedules are read-only in demo mode."}), 403
     deleted = delete_schedule(schedule_id)
-    if deleted:
-        reload_job(schedule_id, None)  # removes the job from the scheduler
     return jsonify({"deleted": deleted})
 
 
@@ -170,4 +163,15 @@ def schedules_run_now(schedule_id):
 
 @schedules_bp.route("/schedules/status", methods=["GET"])
 def schedules_status():
-    return jsonify({"scheduler_available": scheduler_available()})
+    """Scheduler heartbeat and the last run that succeeded, for operators."""
+    if DEMO_MODE:
+        return jsonify({"scheduler_running": True, "heartbeat_age_seconds": 0})
+    age = heartbeat_age()
+    successes = [s["last_success"] for s in list_schedules() if s["last_success"]]
+    return jsonify(
+        {
+            "scheduler_running": scheduler_running(),
+            "heartbeat_age_seconds": None if age is None else round(age),
+            "last_successful_run_at": max(successes, default=None),
+        }
+    )

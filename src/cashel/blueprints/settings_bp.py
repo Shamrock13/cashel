@@ -120,6 +120,7 @@ from cashel.alert_engine import (  # noqa: E402
     delete_threshold as _delete_threshold,
     get_alert_channels,
     save_alert_channels as _save_alert_channels,
+    COMPLIANCE_METRICS,
     VALID_METRICS,
     VALID_OPERATORS,
 )
@@ -141,6 +142,14 @@ def alert_thresholds_save():
     operator = data.get("operator", "")
     if metric not in VALID_METRICS:
         return jsonify({"error": f"Invalid metric: {metric}"}), 400
+    if metric in COMPLIANCE_METRICS:
+        # Audits count compliance findings but have no compliance percentage.
+        return jsonify(
+            {
+                "error": "Audits have no compliance percentage, so this alert would "
+                "never fire. Use the score or a finding count."
+            }
+        ), 400
     if operator not in VALID_OPERATORS:
         return jsonify({"error": f"Invalid operator: {operator}"}), 400
     try:

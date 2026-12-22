@@ -5,13 +5,25 @@ but includes FTD-specific commands such as access-control-policy, threat-detecti
 and intrusion-policy references.
 """
 
-from ciscoconfparse import CiscoConfParse
+import re
+
+from .cisco_config import CiscoConfig
 
 from .audit_engine import (
+    TELNET_ACCESS_RE,
     _asa_acl_entries,
+    _asa_allows_telnet,
+    _asa_coverage_findings,
+    _asa_duplicate_key,
+    _asa_is_icmp_any_any,
+    _asa_is_ip_any_any,
     _asa_metadata,
-    _asa_scope_is_any,
-    parse_asa_object_context,
+)
+from .asa_exposure import (
+    snmp_line,
+    acls_needing_deny,
+    check_management_access,
+    check_open_services,
 )
 from .models.findings import make_finding
 
@@ -60,7 +72,7 @@ def _f(
 
 
 def _ftd_acl_entries(parse, action=None):
-    return _asa_acl_entries(parse, parse_asa_object_context(parse), action=action)
+    return _asa_acl_entries(parse, action=action)
 
 
 def _ftd_metadata(entry, extra=None):
@@ -103,71 +115,28 @@ def _ftd_acl_finding(
     )
 
 
-def _ftd_has_any_any_deny(entries):
-    return any(
-        entry["protocol"] in {"ip", "any"}
-        and _asa_scope_is_any(entry["expanded_source"])
-        and _asa_scope_is_any(entry["expanded_destination"])
-        for entry in entries
-    )
-
-
-def _ftd_duplicate_key(entry):
-    return (
-        entry["acl_name"].lower(),
-        entry["action"],
-        tuple(v.lower() for v in entry["expanded_source"]),
-        tuple(v.lower() for v in entry["expanded_destination"]),
-        tuple(v.lower() for v in entry["expanded_service"]),
-    )
-
-
-def _ftd_allows_telnet(entry):
-    return any(
-        str(service).lower() in {"tcp/23", "telnet"}
-        for service in entry["expanded_service"]
-    )
-
-
-def _ftd_is_icmp_any_any(entry):
-    return (
-        entry["protocol"] == "icmp"
-        and _asa_scope_is_any(entry["expanded_source"])
-        and _asa_scope_is_any(entry["expanded_destination"])
-    )
-
-
-def _ftd_is_ip_any_any(entry):
-    return (
-        entry["protocol"] in {"ip", "any"}
-        and _asa_scope_is_any(entry["expanded_source"])
-        and _asa_scope_is_any(entry["expanded_destination"])
-    )
-
-
 # ── Detection ─────────────────────────────────────────────────────────────────
 
-FTD_MARKERS = (
-    "access-control-policy",
-    "firepower threat defense",
-    "firepower-module",
-    "intrusion-policy",
-    "snort",
+# Anchored to statements and header lines. The whole config is searched, so a bare
+# substring match would turn an ASA with an object named "SNORT-SENSOR" into an FTD.
+_FTD_MARKER_RE = re.compile(
+    r"^[ \t]*(?:access-control-policy|firepower-module|intrusion-policy|snort|NGFW[ \t]+Version)\b"
+    r"|^[ \t]*(?:[!:#].*|cisco[ \t]+)?firepower threat defense",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
 def is_ftd_config(content: str) -> bool:
     """Return True if the config content contains FTD-specific markers."""
-    lower = content.lower()
-    return any(m in lower for m in FTD_MARKERS)
+    return _FTD_MARKER_RE.search(content) is not None
 
 
 # ── Parser ────────────────────────────────────────────────────────────────────
 
 
 def parse_ftd(filepath):
-    """Parse an FTD running config using CiscoConfParse (LINA/ASA-compatible CLI)."""
-    return CiscoConfParse(filepath, ignore_blank_lines=False)
+    """Parse an FTD running config using CiscoConfig (LINA/ASA-compatible CLI)."""
+    return CiscoConfig(filepath)
 
 
 # ── Individual checks ─────────────────────────────────────────────────────────
@@ -241,7 +210,7 @@ def _check_ssl_inspection(parse):
 def _check_any_any(parse):
     findings = []
     for entry in _ftd_acl_entries(parse, action="permit"):
-        if not _ftd_is_ip_any_any(entry):
+        if not _asa_is_ip_any_any(entry):
             continue
         findings.append(
             _ftd_acl_finding(
@@ -276,7 +245,7 @@ def _check_any_any(parse):
 def _check_missing_logging(parse):
     findings = []
     for entry in _ftd_acl_entries(parse, action="permit"):
-        if "log" in entry["acl_line"]:
+        if entry["rule"].logged:
             continue
         findings.append(
             _ftd_acl_finding(
@@ -303,31 +272,35 @@ def _check_missing_logging(parse):
 
 
 def _check_deny_all(parse):
-    if _ftd_has_any_any_deny(_ftd_acl_entries(parse, action="deny")):
-        return []
-    if parse.find_objects(r"access-list.*deny ip any any"):
-        return []
-    return [
-        _f(
-            "HIGH",
-            "hygiene",
-            "[HIGH] No explicit deny-all rule found at end of ACL",
-            "Add 'access-list <name> deny ip any any log' as the last entry in each ACL. "
-            "Implicit deny produces no log entries and cannot be verified during audits.",
-            id="CASHEL-FTD-HYGIENE-001",
-            title="Explicit deny-all ACL rule missing",
-            affected_object="ACL termination",
-            rule_name="explicit deny-all",
-            confidence="medium",
-            impact="Traffic denied by the implicit rule may not produce auditable deny logs.",
-            verification=(
-                "Confirm each ACL terminates with an explicit deny ip any any log entry, "
-                "then re-run the audit."
-            ),
-            rollback="Remove the added explicit deny entry if it creates unexpected logging or policy behavior.",
-            suggested_commands=["access-list <ACL_NAME> deny ip any any log"],
-        )
-    ]
+    entries = _ftd_acl_entries(parse)
+    if entries:
+        return [_missing_deny_all(name) for name in acls_needing_deny(parse, entries)]
+    return [_missing_deny_all()]
+
+
+def _missing_deny_all(acl_name=""):
+    where = f" of ACL '{acl_name}'" if acl_name else " of ACL"
+    return _f(
+        "HIGH",
+        "hygiene",
+        f"[HIGH] No explicit deny-all rule found at end{where}",
+        "Add 'access-list <name> deny ip any any log' as the last entry in each ACL. "
+        "Implicit deny produces no log entries and cannot be verified during audits.",
+        id="CASHEL-FTD-HYGIENE-001",
+        title="Explicit deny-all ACL rule missing",
+        affected_object=acl_name or "ACL termination",
+        rule_name=acl_name or "explicit deny-all",
+        confidence="medium",
+        impact="Traffic denied by the implicit rule may not produce auditable deny logs.",
+        verification=(
+            "Confirm each ACL terminates with an explicit deny ip any any log entry, "
+            "then re-run the audit."
+        ),
+        rollback="Remove the added explicit deny entry if it creates unexpected logging or policy behavior.",
+        suggested_commands=[
+            f"access-list {acl_name or '<ACL_NAME>'} extended deny ip any any log"
+        ],
+    )
 
 
 def _check_telnet(parse):
@@ -351,10 +324,10 @@ def _check_telnet(parse):
             ),
             suggested_commands=[f"no {r.text.strip()}"],
         )
-        for r in parse.find_objects(r"^telnet\s")
+        for r in parse.find_objects(TELNET_ACCESS_RE)
     ]
     for entry in _ftd_acl_entries(parse, action="permit"):
-        if not _ftd_allows_telnet(entry):
+        if not _asa_allows_telnet(entry):
             continue
         findings.append(
             _ftd_acl_finding(
@@ -386,7 +359,7 @@ def _check_snmp_community(parse):
         _f(
             "HIGH",
             "protocol",
-            f"[HIGH] SNMPv1/v2c community string in use: {r.text.strip()}",
+            f"[HIGH] SNMPv1/v2c community string in use: {snmp_line(r.text)}",
             "Migrate to SNMPv3 with authentication and encryption (authPriv). "
             "SNMPv1/v2c transmit community strings in cleartext and lack per-user auth.",
         )
@@ -460,7 +433,7 @@ def _check_http_server(parse):
 def _check_redundant_rules(parse):
     findings, seen = [], {}
     for entry in _ftd_acl_entries(parse, action="permit"):
-        key = _ftd_duplicate_key(entry)
+        key = _asa_duplicate_key(entry)
         if key in seen:
             findings.append(
                 _ftd_acl_finding(
@@ -501,7 +474,7 @@ def _check_redundant_rules(parse):
 def _check_icmp_any(parse):
     findings = []
     for entry in _ftd_acl_entries(parse, action="permit"):
-        if not _ftd_is_icmp_any_any(entry):
+        if not _asa_is_icmp_any_any(entry):
             continue
         findings.append(
             _ftd_acl_finding(
@@ -554,5 +527,8 @@ def audit_ftd(filepath):
         + _check_http_server(parse)
         + _check_redundant_rules(parse)
         + _check_icmp_any(parse)
+        + check_open_services(_ftd_acl_entries(parse), "ftd", _ftd_metadata)
+        + check_management_access(parse, "ftd")
+        + _asa_coverage_findings(parse, "ftd", _ftd_metadata)
     )
     return findings, parse

@@ -24,8 +24,45 @@ VENDOR_DISPLAY = {
 ALL_VENDORS = set(VENDOR_DISPLAY)
 
 
+def read_config_text(path: str) -> str:
+    """Read a whole config for vendor detection and validation.
+
+    Never pass a prefix of the file to the helpers below: rules routinely start
+    far into a real config (after interfaces, objects, or shared address lists),
+    and truncated JSON does not parse. Uploads are size-capped by the caller.
+    """
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def resolve_vendor(vendor: str, content: str, filename: str) -> str | None:
+    """Turn a user-facing vendor choice into a parser key.
+
+    ``auto`` is detected from the content, and the Cisco choices resolve to
+    ``ftd`` or ``asa``. Returns None when auto-detection finds nothing.
+    """
+    from .ftd import is_ftd_config
+
+    resolved = detect_vendor(content, filename) if vendor == "auto" else vendor
+    if resolved in ("cisco", "asa"):
+        return "ftd" if is_ftd_config(content) else "asa"
+    return resolved
+
+
+def has_azure_rules(item) -> bool:
+    if not isinstance(item, dict):
+        return False
+    props = item.get("properties")
+    return any(
+        "securityRules" in d or "defaultSecurityRules" in d
+        for d in (item, props if isinstance(props, dict) else {})
+    )
+
+
 def detect_vendor(content: str, filename: str) -> str | None:
-    """Infer firewall vendor from file content and filename."""
+    """Infer firewall vendor from the full file content and filename."""
+    from .ftd import is_ftd_config
+
     filename_lower = filename.lower()
     content_lower = content.lower()
     stripped = content.strip()
@@ -37,7 +74,7 @@ def detect_vendor(content: str, filename: str) -> str | None:
         or filename_lower.endswith(".json")
     ):
         try:
-            data = json.loads(content[:8192])  # partial parse for detection
+            data = json.loads(content)
             if isinstance(data, dict):
                 if (
                     "SecurityGroups" in data
@@ -45,11 +82,11 @@ def detect_vendor(content: str, filename: str) -> str | None:
                     or "IpPermissions" in data
                 ):
                     return "aws"
-                if "securityRules" in data or "defaultSecurityRules" in data:
+                if has_azure_rules(data):
                     return "azure"
                 if isinstance(data.get("value"), list):
                     # Could be az network nsg list output
-                    if data["value"] and "securityRules" in data["value"][0]:
+                    if data["value"] and has_azure_rules(data["value"][0]):
                         return "azure"
                 if (
                     "items" in data
@@ -69,7 +106,7 @@ def detect_vendor(content: str, filename: str) -> str | None:
                 first = data[0]
                 if "GroupId" in first or "IpPermissions" in first:
                     return "aws"
-                if "securityRules" in first or "defaultSecurityRules" in first:
+                if has_azure_rules(first):
                     return "azure"
                 if "direction" in first and ("allowed" in first or "denied" in first):
                     return "gcp"
@@ -78,14 +115,18 @@ def detect_vendor(content: str, filename: str) -> str | None:
 
     # XML-based: pfSense or Palo Alto
     if stripped.startswith("<") or filename_lower.endswith(".xml"):
-        if "<pfsense>" in content_lower or (
-            "<filter>" in content_lower and "<rule>" in content_lower
-        ):
+        if "<pfsense>" in content_lower:
             return "pfsense"
-        if any(
+        has_paloalto_markers = any(
             k in content_lower
             for k in ("<devices>", "<vsys>", "<security>", "<rulebase>")
-        ):
+        )
+        # Check the PAN-OS root element first: its log settings also use <filter>.
+        if has_paloalto_markers and re.search(r"<config[\s>]", content_lower):
+            return "paloalto"
+        if "<filter>" in content_lower and "<rule>" in content_lower:
+            return "pfsense"
+        if has_paloalto_markers:
             return "paloalto"
 
     # Text-based: Fortinet
@@ -95,15 +136,7 @@ def detect_vendor(content: str, filename: str) -> str | None:
         return "fortinet"
 
     # Text-based: Cisco FTD (check before ASA — FTD has ASA-style ACLs too)
-    if any(
-        k in content_lower
-        for k in (
-            "access-control-policy",
-            "firepower threat defense",
-            "firepower-module",
-            "intrusion-policy",
-        )
-    ):
+    if is_ftd_config(content):
         return "ftd"
 
     # Text-based: Juniper SRX ("set" style or hierarchical brace style)
@@ -121,7 +154,7 @@ def detect_vendor(content: str, filename: str) -> str | None:
     # JSON nftables ("nft -j list ruleset")
     if stripped.startswith("{") or stripped.startswith("["):
         try:
-            data = json.loads(content[:8192])
+            data = json.loads(content)
             nft_entries = data if isinstance(data, list) else data.get("nftables", [])
             if isinstance(nft_entries, list) and any(
                 "chain" in e or "rule" in e for e in nft_entries
@@ -265,7 +298,7 @@ def validate_vendor_format(
                 "GCP VPC firewall exports are JSON. Please upload a .json file.",
             )
         try:
-            parsed = json.loads(content[:8192])
+            parsed = json.loads(content)
             items = (
                 parsed if isinstance(parsed, list) else parsed.get("items", [parsed])
             )
@@ -299,7 +332,7 @@ def validate_vendor_format(
         is_nft_json = False
         if is_json:
             try:
-                data = json.loads(content[:8192])
+                data = json.loads(content)
                 nft_entries = (
                     data if isinstance(data, list) else data.get("nftables", [])
                 )
