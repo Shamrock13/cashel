@@ -54,7 +54,6 @@ Planned:
 
 Deprecated / under review:
 
-- Legacy commercial compliance messaging
 - Treating all supported vendors as equal maturity
 
 ---
@@ -217,28 +216,6 @@ More detail: [docs/performance.md](docs/performance.md) and [docs/operations.md]
 
 ---
 
-## Licensing Direction
-
-Cashel is MIT licensed. Compliance checks are not gated by a license or legacy access state; they run when a supported framework is selected and the selected vendor has current compliance mappings.
-
-Current behavior:
-
-- Hygiene audits run without a license.
-- Compliance checks run without a license for supported framework/vendor combinations.
-- Demo mode is a hosted sample/runtime behavior, not a licensing bypass.
-- Legacy license activation/deactivation routes and UI copy have been removed.
-
-Preferred direction:
-
-- Treat compliance as a data-quality and evidence-mapping problem, not an unlock.
-- Make compliance controls data-driven and mapped to stable finding IDs.
-- Include evidence, affected object/rule, remediation, verification, and status in compliance exports.
-- Remove stale sales links and commercial-feature claims from product docs and UI.
-
-Tracking docs: [docs/product-contract.md](docs/product-contract.md)
-
----
-
 ## Compliance Direction
 
 Compliance support is useful only when it is evidence-backed and auditable.
@@ -247,7 +224,7 @@ Current behavior:
 
 - Supported framework labels include CIS, DISA STIG, HIPAA, NIST, PCI-DSS, and SOC2.
 - Current checks map some findings to framework-style labels.
-- Compliance checks run without legacy license state.
+- Every check is available to every user.
 
 Future behavior:
 
@@ -366,7 +343,7 @@ Current version in `pyproject.toml`: **2.0.0**.
 
 ## License
 
-Cashel is released under the MIT License.
+Cashel is free and open source, released under the [MIT License](LICENSE).
 
 ---
 

@@ -44,8 +44,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | Juniper/pfSense depth | Partial | Useful audit coverage exists; not the current top depth priority. |
 | Cloud firewall depth | Experimental | AWS/Azure/GCP are useful static checks but not the current depth priority. |
 | Scope-aware shadowing | Partial | Existing shadow checks catch useful cases but are not fully context-aware. |
-| Compliance checks | Partial | Currently partially implemented; run without license or legacy access state for supported framework/vendor combinations. |
-| Legacy compliance access gate | Removed | Compliance is treated as evidence mapping quality, not an unlock. |
+| Compliance checks | Partial | Currently partially implemented for supported framework/vendor combinations. |
 | OIDC SSO | Planned | First-class target. Local auth remains bootstrap/fallback. |
 | SAML SSO | Planned | Future roadmap after OIDC. |
 | Policy-as-code / CI gates | Implemented (v1) | `cashel gate` fails CI on a severity threshold or score floor with exit codes and a provenance-stamped JSON document. Richer intent rules depend on normalized findings/rules. |
@@ -69,7 +68,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 
 ## Compliance Direction
 
-Current compliance behavior is not the long-term contract. Compliance checks are partially implemented, but they are not gated by legacy license state.
+Current compliance behavior is not the long-term contract. Compliance checks are partially implemented.
 
 Long-term compliance should be data-driven:
 

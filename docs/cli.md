@@ -46,8 +46,7 @@ Omit `--vendor` to use auto-detection.
 --compliance stig    DISA STIG
 ```
 
-Compliance checks run without a license or legacy access state when a supported
-framework is selected.
+Compliance checks run when a supported framework is selected.
 
 ## Example output
 

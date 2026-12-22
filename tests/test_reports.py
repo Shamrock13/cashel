@@ -485,16 +485,13 @@ class TestModalMarkup(unittest.TestCase):
         self.assertIn(">Sample Report<", demo_banner)
         self.assertIn(">Get Cashel &rarr;<", demo_banner)
         self.assertNotIn("&#128196;", demo_banner)
-        self.assertNotIn("Licensed", demo_banner)
         self.assertIn(".demo-banner {", css)
         self.assertIn("flex-wrap: wrap", css)
         self.assertIn(".demo-banner-link", css)
 
-    def test_demo_mode_hides_settings_and_license_affordances(self):
+    def test_demo_mode_hides_settings(self):
         body = self._index_template()
 
-        self.assertNotIn("licenseChip", body)
-        self.assertNotIn("Compliance Access", body)
         self.assertIn(
             "{% if not demo_mode and (not current_user or current_user.role == 'admin') %}",
             body,
@@ -505,7 +502,7 @@ class TestModalMarkup(unittest.TestCase):
             body,
         )
 
-    def test_modern_report_templates_have_no_paid_license_language(self):
+    def test_modern_report_templates_have_no_retired_styling(self):
         root = os.path.join(os.path.dirname(__file__), "..", "src", "cashel")
         template_paths = [
             os.path.join(root, "templates", "audit_report_pdf.html"),
@@ -515,12 +512,7 @@ class TestModalMarkup(unittest.TestCase):
             os.path.join(root, "templates", "_modern_report_pdf_styles.html"),
         ]
         banned = [
-            "Cashel Pro",
-            "Buy a license",
-            "Gumroad",
-            "license unlocks",
             "watermark",
-            "Compliance unlock",
             "Bootstrap",
             "blue header",
         ]
@@ -735,25 +727,6 @@ class TestModalMarkup(unittest.TestCase):
             ".log-tag.login_failure",
         ):
             self.assertIn(selector, css)
-
-    def test_legacy_compliance_access_ui_is_removed(self):
-        body = self._index_template()
-        style_path = os.path.join(
-            os.path.dirname(__file__), "..", "src", "cashel", "static", "style.css"
-        )
-        with open(style_path, encoding="utf-8") as fh:
-            css = fh.read()
-
-        self.assertNotIn("licenseChip", body)
-        self.assertNotIn("licenseKeyInput", body)
-        self.assertNotIn("activateLicenseBtn", body)
-        self.assertNotIn("deactivateLicenseBtn", body)
-        self.assertNotIn("Legacy compliance access", body)
-        self.assertNotIn("Deprecated compatibility gate", body)
-        self.assertNotIn("Buy a license", body)
-        self.assertNotIn(".license-chip", css)
-        self.assertNotIn(".btn-activate-license", css)
-        self.assertNotIn(".license-buy-link", css)
 
     def test_smtp_actions_are_inline_and_pill_sized(self):
         body = self._index_template()
