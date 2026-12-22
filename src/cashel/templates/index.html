@@ -2646,7 +2646,9 @@
       const s = data.summary || {};
       const parts = [];
       if (vendor)          parts.push("Detected <b>" + vendor + "</b>.");
-      if (total > 0)       parts.push(total + " finding" + (total === 1 ? "" : "s") + " across " + [s.critical > 0 && "Critical", s.high > 0 && "High", s.medium > 0 && "Medium"].filter(Boolean).join(", ") + ".");
+      if (s.status === "incomplete") parts.push("<b>Audit incomplete.</b> This config was not read in full, so it has no score.");
+      const levels = [s.critical > 0 && "Critical", s.high > 0 && "High", s.medium > 0 && "Medium", s.low > 0 && "Low"].filter(Boolean).join(", ");
+      if (total > 0)       parts.push(total + " finding" + (total === 1 ? "" : "s") + (levels ? " across " + levels : "") + ".");
       else                 parts.push("No findings — config looks clean.");
       descEl.innerHTML = parts.join(" ");
     }
@@ -3519,11 +3521,18 @@
     if (s.nist_high   || s.nist_medium)  { items.push({ label:"NIST High",   value:s.nist_high,   numMod:"", filter:"compliance"}); items.push({ label:"NIST Med",    value:s.nist_medium,  numMod:"", filter:"compliance"}); }
     if (s.pci_high    || s.pci_medium)   { items.push({ label:"PCI High",    value:s.pci_high,    numMod:"", filter:"compliance"}); items.push({ label:"PCI Med",     value:s.pci_medium,   numMod:"", filter:"compliance"}); }
     if (s.soc2_high   || s.soc2_medium)  { items.push({ label:"SOC2 High",   value:s.soc2_high,   numMod:"", filter:"compliance"}); items.push({ label:"SOC2 Med",    value:s.soc2_medium,  numMod:"", filter:"compliance"}); }
+    if (s.low) items.splice(3, 0, { label: "Low", value: s.low, numMod: "", filter: "low" });
+    let notice = "";
+    if (s.status === "incomplete") {
+      const reasons = (s.incomplete_reasons || []).join(" ");
+      notice = `<div class="alert alert-error" role="alert"><strong>Audit incomplete, no score given.</strong> ${escHtml(reasons)}</div>`;
+      items.push({ label: "Score", value: "None", numMod: "crit", filter: "", featured: true });
+    }
     if (s.score !== undefined && s.score !== null) {
       const scoreMod = s.score >= 80 ? "ok" : s.score >= 50 ? "med" : "crit";
       items.push({ label: "Score /100", value: s.score, numMod: scoreMod, filter: "", featured: true });
     }
-    return `<div class="stats">${items.map(i =>
+    return `${notice}<div class="stats">${items.map(i =>
       `<div class="stat${i.featured ? " featured" : ""}" data-filter="${i.filter}" title="Click to filter">
          <div class="lbl">${i.label}</div><div class="num${i.numMod ? " " + i.numMod : ""}">${i.value}${i.label === "Score /100" ? '<span style="color: var(--ink-3); font-weight: 300; font-size: 20px;"> / 100</span>' : ""}</div>
        </div>`
@@ -3625,6 +3634,8 @@
 
   function findingClass(f) {
     const msg = findingText(f);
+    if (msg.includes("[ERROR]")) return "crit";
+    if (msg.includes("[LOW]")) return "low";
     if (msg.includes("[CRITICAL]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "crit";
     if (msg.includes("[HIGH]")   && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "high";
     if (msg.includes("[MEDIUM]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "med";
@@ -3640,6 +3651,8 @@
     hygiene:    { label: "Hygiene",     cls: "cat-hygiene" },
     redundancy: { label: "Redundancy",  cls: "cat-redundancy" },
     compliance: { label: "Compliance",  cls: "cat-compliance" },
+    parse:      { label: "Incomplete",  cls: "cat-exposure" },
+    coverage:   { label: "Coverage",    cls: "cat-hygiene" },
   };
 
   function buildFindingHTML(f) {
@@ -3764,7 +3777,8 @@
           <div class="alert alert-error" style="margin:0.5rem 0 0">${escHtml(r.error || "Unknown error")}</div>
         </div>`;
       }
-      const scoreVal = s.score !== undefined ? s.score : "—";
+      const incomplete = s.status === "incomplete";
+      const scoreVal = s.score ?? "—";
       const findingsCount = (r.enriched_findings || r.findings || []).length;
       return `<div class="bulk-item">
         <div class="bulk-item-head">
@@ -3780,8 +3794,8 @@
           </div>
           <div class="bulk-score-stack">
             <div class="bulk-score-line">
-              <div class="score-big">${scoreVal}<span>/100</span></div>
-              <span class="bulk-status-badge badge-ok">OK</span>
+              <div class="score-big">${scoreVal}<span>${incomplete ? "" : "/100"}</span></div>
+              <span class="bulk-status-badge ${incomplete ? "badge-fail" : "badge-ok"}">${incomplete ? "Incomplete" : "OK"}</span>
             </div>
             <div class="bulk-actions">
               <button class="btn-outline btn-sm bulk-results-btn" data-result-idx="${i}">View Results</button>

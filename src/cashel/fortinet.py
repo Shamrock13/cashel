@@ -1,9 +1,54 @@
-# Services considered insecure if allowed to broad destinations
+import re
 import shlex
 
-from .models.findings import make_finding
+from .models.findings import incomplete_findings, make_finding
+from .models.rules import (
+    AddressScope,
+    NormalizedRule,
+    ServiceScope,
+    parse_port_list,
+)
 
-_INSECURE_SERVICES = {"TELNET", "HTTP", "FTP", "TFTP", "SNMP"}
+# Cleartext services, by the port that identifies them.
+_INSECURE_PORTS = (
+    ("TELNET", "tcp", 23),
+    ("HTTP", "tcp", 80),
+    ("FTP", "tcp", 21),
+    ("TFTP", "udp", 69),
+    ("SNMP", "udp", 161),
+)
+
+# FortiOS built-in services, used when the config does not include their definitions.
+_BUILTIN_SERVICES = {
+    "ALL_TCP": ServiceScope.of("tcp"),
+    "ALL_UDP": ServiceScope.of("udp"),
+    "ALL_ICMP": ServiceScope.of("icmp"),
+    "ALL_ICMP6": ServiceScope.of("icmp6"),
+    "PING": ServiceScope.of("icmp"),
+    "DNS": ServiceScope.of("tcp-udp", ((53, 53),)),
+    "FTP": ServiceScope.of("tcp", ((21, 21),)),
+    "FTP_GET": ServiceScope.of("tcp", ((21, 21),)),
+    "FTP_PUT": ServiceScope.of("tcp", ((21, 21),)),
+    "HTTP": ServiceScope.of("tcp", ((80, 80),)),
+    "HTTPS": ServiceScope.of("tcp", ((443, 443),)),
+    "IMAP": ServiceScope.of("tcp", ((143, 143),)),
+    "IMAPS": ServiceScope.of("tcp", ((993, 993),)),
+    "LDAP": ServiceScope.of("tcp", ((389, 389),)),
+    "MS-SQL": ServiceScope.of("tcp", ((1433, 1434),)),
+    "MYSQL": ServiceScope.of("tcp", ((3306, 3306),)),
+    "NTP": ServiceScope.of("tcp-udp", ((123, 123),)),
+    "POP3": ServiceScope.of("tcp", ((110, 110),)),
+    "RDP": ServiceScope.of("tcp", ((3389, 3389),)),
+    "SMB": ServiceScope.of("tcp", ((445, 445),)),
+    "SMTP": ServiceScope.of("tcp", ((25, 25),)),
+    "SMTPS": ServiceScope.of("tcp", ((465, 465),)),
+    "SNMP": ServiceScope.of("tcp-udp", ((161, 162),)),
+    "SSH": ServiceScope.of("tcp", ((22, 22),)),
+    "SYSLOG": ServiceScope.of("udp", ((514, 514),)),
+    "TELNET": ServiceScope.of("tcp", ((23, 23),)),
+    "TFTP": ServiceScope.of("udp", ((69, 69),)),
+    "VNC": ServiceScope.of("tcp", ((5900, 5900),)),
+}
 
 _WAN_INTFS = {"wan", "wan1", "wan2", "internet", "outside", "untrust"}
 _BROAD_VALUES = {"all", "any", "*"}
@@ -23,10 +68,6 @@ def _normalize_broad(value):
     if str(value).lower() in _BROAD_VALUES:
         return "ALL"
     return value
-
-
-def _is_broad(values):
-    return "ALL" in values
 
 
 def _f(
@@ -177,6 +218,148 @@ def _expanded_service(p):
     )
 
 
+def _address_scope(name, p, seen=frozenset()):
+    if str(name).lower() in _BROAD_VALUES:
+        return AddressScope.any()
+    if str(name).lower() == "none":
+        return AddressScope()
+    if name in seen:
+        return AddressScope()
+    seen = seen | {name}
+    groups, objects = _address_groups(p), _address_objects(p)
+    if name in groups:
+        group = groups[name]
+        scope = AddressScope.union(
+            _address_scope(member, p, seen) for member in group.get("member", [])
+        )
+        if group.get("exclude") == "enable":
+            scope = scope.subtract(
+                AddressScope.union(
+                    _address_scope(member, p, seen)
+                    for member in group.get("exclude-member", [])
+                )
+            )
+        return scope
+    if name not in objects:
+        return AddressScope.network(name) or AddressScope.unknown(name)
+    obj = objects[name]
+    kind = obj.get("type") or "ipmask"
+    if kind == "iprange":
+        scope = AddressScope.range(obj.get("start-ip", ""), obj.get("end-ip", ""))
+        return scope or AddressScope.unknown(name)
+    if kind in {"ipmask", "subnet", "ipprefix"}:
+        # FortiOS leaves default values out of a backup, and the default
+        # subnet is 0.0.0.0/0, so an address with no subnet matches everything.
+        subnet = obj.get("subnet")
+        if not subnet:
+            return AddressScope.any()
+        return AddressScope.network(subnet) or AddressScope.unknown(name)
+    return AddressScope.unknown(f"@{kind} {name}")
+
+
+def _service_scope(name, p, seen=frozenset()):
+    if str(name).lower() in _BROAD_VALUES:
+        return ServiceScope.any()
+    if name in seen or str(name).upper() == "NONE":
+        return ServiceScope()
+    seen = seen | {name}
+    groups, objects = _service_groups(p), _service_objects(p)
+    if name in groups:
+        return ServiceScope.union(
+            _service_scope(member, p, seen) for member in groups[name].get("member", [])
+        )
+    if name not in objects:
+        text = str(name).upper()
+        if text in _BUILTIN_SERVICES:
+            return _BUILTIN_SERVICES[text]
+        match = re.fullmatch(r"(TCP|UDP)[/_-](\d+(?:-\d+)?)", text)
+        ranges = parse_port_list(match[2]) if match else None
+        if match and ranges:
+            return ServiceScope.of(match[1].lower(), ranges)
+        return ServiceScope.unknown(name)
+    obj = objects[name]
+    protocol = (obj.get("protocol") or "").upper()
+    if protocol == "IP":
+        return ServiceScope.of(obj.get("protocol-number") or "0")
+    if protocol in {"ICMP", "ICMP6"}:
+        return ServiceScope.of(protocol.lower())
+    scopes = []
+    for proto in ("tcp", "udp", "sctp"):
+        for item in (obj.get(f"{proto}-portrange") or "").split():
+            # DESTINATION[:SOURCE]
+            ranges = parse_port_list(item.split(":")[0])
+            scopes.append(
+                ServiceScope.of(proto, ranges) if ranges else ServiceScope.unknown(name)
+            )
+    if scopes:
+        return ServiceScope.union(scopes)
+    return _BUILTIN_SERVICES.get(str(name).upper()) or ServiceScope.unknown(name)
+
+
+def _side_scope(p, side):
+    names = [*p.get(f"{side}addr", []), *p.get(f"{side}addr6", [])]
+    scope = AddressScope.union(_address_scope(name, p) for name in names)
+    return scope.negate() if p.get(f"{side}addr-negate") == "enable" else scope
+
+
+def _action(p):
+    """FortiOS leaves the default action, deny, out of a backup."""
+    return p.get("action") or "deny"
+
+
+def normalize_policy(p):
+    """Translate a parsed FortiGate policy into a NormalizedRule."""
+    service = ServiceScope.union(
+        _service_scope(name, p) for name in p.get("service", [])
+    )
+    if p.get("service-negate") == "enable":
+        service = service.negate()
+    destination = _side_scope(p, "dst")
+    if p.get("internet-service") == "enable":
+        destination = AddressScope.unknown("@internet-service")
+        service = ServiceScope.unknown("@internet-service")
+    source = _side_scope(p, "src")
+    if p.get("internet-service-src") == "enable":
+        source = AddressScope.unknown("@internet-service")
+    return NormalizedRule(
+        vendor="fortinet",
+        policy="firewall policy",
+        name=_policy_name(p),
+        action="allow" if _action(p) == "accept" else "deny",
+        source=source,
+        destination=destination,
+        service=service,
+        enabled=p.get("status") != "disable",
+        logged=p.get("logtraffic") in {"all", "utm"},
+        raw=_policy_evidence(p),
+        source_zones=tuple(p.get("srcintf", [])),
+        destination_zones=tuple(p.get("dstintf", [])),
+    )
+
+
+def compliance_view(policies):
+    """Policies rewritten so the compliance checks see what each rule matches.
+
+    Those checks look for the literal words "all" and "ALL". Broad scopes are
+    spelled that way here, negated ones are not, and disabled policies carry no
+    action because they permit nothing.
+    """
+    view = []
+    for p in policies or []:
+        rule = normalize_policy(p)
+        copy = dict(p)
+        copy["action"] = _action(p) if rule.enabled else ""
+        for key, scope in (("srcaddr", rule.source), ("dstaddr", rule.destination)):
+            if scope.is_broad:
+                copy[key] = ["all"]
+            else:
+                copy[key] = [v for v in p.get(key, []) if v.lower() != "all"]
+        if rule.service.all:
+            copy["service"] = ["ALL"]
+        view.append(copy)
+    return view
+
+
 def _set_values(line, prefix):
     return [x.strip('"') for x in shlex.split(line.replace(prefix, "", 1).strip())]
 
@@ -275,140 +458,168 @@ def _new_policy(policy_id):
         "application-list": "",
         "webfilter-profile": "",
         "profile-protocol-options": "",
+        "srcaddr6": [],
+        "dstaddr6": [],
+        "srcaddr-negate": "",
+        "dstaddr-negate": "",
+        "service-negate": "",
+        "internet-service": "",
+        "internet-service-src": "",
     }
+
+
+_SECTIONS = {
+    "firewall policy": "policy",
+    "firewall policy6": "policy",
+    "firewall address": "address",
+    "firewall address6": "address",
+    "firewall addrgrp": "addrgrp",
+    "firewall addrgrp6": "addrgrp",
+    "firewall service custom": "service",
+    "firewall service group": "service_group",
+    "system interface": "interface",
+    "system admin": "admin",
+}
+
+_LIST_FIELDS = {
+    "srcintf",
+    "dstintf",
+    "srcaddr",
+    "dstaddr",
+    "srcaddr6",
+    "dstaddr6",
+    "service",
+    "member",
+    "exclude-member",
+    "allowaccess",
+}
+
+
+def _new_entry(section, name):
+    if section == "policy":
+        return _new_policy(name)
+    entry = {"name": name}
+    if section == "address":
+        entry["subnet"] = ""
+    elif section in {"addrgrp", "service_group"}:
+        entry["member"] = []
+    elif section == "service":
+        entry.update({"tcp-portrange": "", "udp-portrange": "", "protocol": ""})
+    return entry
+
+
+def parse_fortinet_config(filepath):
+    """Parse a FortiGate config into policies, objects and management settings.
+
+    Returns (config, error). ``config["problems"]`` lists anything that shows
+    the file is not a complete export.
+    """
+    try:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
+            content = f.read()
+    except OSError as e:
+        return None, f"Failed to read FortiGate config: {e}"
+
+    policies = []
+    named = {
+        kind: {}
+        for kind in (
+            "address",
+            "addrgrp",
+            "service",
+            "service_group",
+            "interface",
+            "admin",
+        )
+    }
+    problems = []
+    unreadable = 0
+    saw_policy_section = False
+    # Each open "config" block holds [section, current entry]. Blocks nest, so an
+    # "end" inside an interface must not close the interface itself.
+    stack = []
+
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("config "):
+            section = _SECTIONS.get(line[7:].strip())
+            inside_entry = bool(stack) and stack[-1][1] is not None
+            if inside_entry and stack[-1][0] is not None:
+                section = None
+            stack.append([section, None])
+            saw_policy_section = saw_policy_section or section == "policy"
+            continue
+        if line == "end":
+            if stack:
+                section, current = stack.pop()
+                if section and current is not None:
+                    _store_entry(section, current, policies, named)
+            continue
+        if not stack or stack[-1][0] is None:
+            continue
+        section, current = stack[-1]
+        if line == "next":
+            if current is not None:
+                _store_entry(section, current, policies, named)
+                stack[-1][1] = None
+            continue
+        try:
+            if line.startswith("edit "):
+                stack[-1][1] = _new_entry(section, _set_value(line, "edit "))
+            elif current is not None and line.startswith(("set ", "append ")):
+                verb, key, *_ = line.split(None, 2)
+                values = _set_values(line, f"{verb} {key}")
+                if section == "address" and key == "ip6":
+                    key = "subnet"
+                if key in _LIST_FIELDS:
+                    existing = current.get(key, []) if verb == "append" else []
+                    current[key] = existing + values
+                else:
+                    current[key] = " ".join(values)
+        except ValueError:
+            # Unbalanced quotes. Comments may legally span lines, so only
+            # fields that change what a rule matches count as unreadable.
+            if not re.match(r"(?:set|append) (?:comments?|description|name)\b", line):
+                unreadable += 1
+
+    if not saw_policy_section:
+        problems.append("no 'config firewall policy' section was found in this file")
+    if stack:
+        problems.append("the config stops in the middle of a section")
+    if re.search(r"^\s*--\s*More\s*--", content, re.MULTILINE):
+        problems.append("the capture contains '--More--' pager breaks")
+    if unreadable:
+        problems.append(f"{unreadable} line(s) could not be read")
+
+    for policy in policies:
+        policy["_address_objects"] = named["address"]
+        policy["_address_groups"] = named["addrgrp"]
+        policy["_service_objects"] = named["service"]
+        policy["_service_groups"] = named["service_group"]
+
+    return {
+        "policies": policies,
+        "interfaces": list(named["interface"].values()),
+        "admins": list(named["admin"].values()),
+        "problems": problems,
+    }, None
+
+
+def _store_entry(section, entry, policies, named):
+    if section == "policy":
+        policies.append(entry)
+    else:
+        named[section][entry["name"]] = entry
 
 
 def parse_fortinet(filepath):
     """Parse a FortiGate config and return firewall policies."""
-    try:
-        with open(filepath, "r") as f:
-            content = f.read()
-    except Exception as e:
-        return None, f"Failed to read FortiGate config: {e}"
-
-    policies = []
-    address_objects = {}
-    address_groups = {}
-    service_objects = {}
-    service_groups = {}
-    section = None
-    current = None
-
-    for line in content.splitlines():
-        line = line.strip()
-
-        if not line:
-            continue
-        if line == "config firewall policy":
-            section = "policy"
-            continue
-        if line == "config firewall address":
-            section = "address"
-            continue
-        if line == "config firewall addrgrp":
-            section = "addrgrp"
-            continue
-        if line == "config firewall service custom":
-            section = "service"
-            continue
-        if line == "config firewall service group":
-            section = "service_group"
-            continue
-        if line == "end":
-            section = None
-            current = None
-            continue
-        if line.startswith("edit ") and section:
-            name = _set_value(line, "edit ")
-            if section == "policy":
-                current = _new_policy(name)
-            elif section == "address":
-                current = {"name": name, "subnet": ""}
-            elif section == "addrgrp":
-                current = {"name": name, "member": []}
-            elif section == "service":
-                current = {
-                    "name": name,
-                    "tcp-portrange": "",
-                    "udp-portrange": "",
-                    "protocol": "",
-                }
-            elif section == "service_group":
-                current = {"name": name, "member": []}
-            continue
-
-        if current is not None:
-            if line.startswith("set name "):
-                current["name"] = _set_value(line, "set name ")
-            elif line.startswith("set srcintf "):
-                current["srcintf"] = _set_values(line, "set srcintf ")
-            elif line.startswith("set dstintf "):
-                current["dstintf"] = _set_values(line, "set dstintf ")
-            elif line.startswith("set srcaddr "):
-                current["srcaddr"] = _set_values(line, "set srcaddr ")
-            elif line.startswith("set dstaddr "):
-                current["dstaddr"] = _set_values(line, "set dstaddr ")
-            elif line.startswith("set service "):
-                current["service"] = _set_values(line, "set service ")
-            elif line.startswith("set action "):
-                current["action"] = _set_value(line, "set action ")
-            elif line.startswith("set logtraffic "):
-                current["logtraffic"] = _set_value(line, "set logtraffic ")
-            elif line.startswith("set status "):
-                current["status"] = _set_value(line, "set status ")
-            elif line.startswith("set utm-status "):
-                current["utm-status"] = _set_value(line, "set utm-status ")
-            elif line.startswith("set schedule "):
-                current["schedule"] = _set_value(line, "set schedule ")
-            elif line.startswith("set nat "):
-                current["nat"] = _set_value(line, "set nat ")
-            elif line.startswith("set comments "):
-                current["comments"] = _set_value(line, "set comments ")
-            elif line.startswith("set av-profile "):
-                current["av-profile"] = _set_value(line, "set av-profile ")
-            elif line.startswith("set ips-sensor "):
-                current["ips-sensor"] = _set_value(line, "set ips-sensor ")
-            elif line.startswith("set application-list "):
-                current["application-list"] = _set_value(line, "set application-list ")
-            elif line.startswith("set webfilter-profile "):
-                current["webfilter-profile"] = _set_value(
-                    line, "set webfilter-profile "
-                )
-            elif line.startswith("set profile-protocol-options "):
-                current["profile-protocol-options"] = _set_value(
-                    line, "set profile-protocol-options "
-                )
-            elif line.startswith("set subnet "):
-                parts = _set_values(line, "set subnet ")
-                current["subnet"] = " ".join(parts)
-            elif line.startswith("set member "):
-                current["member"] = _set_values(line, "set member ")
-            elif line.startswith("set tcp-portrange "):
-                current["tcp-portrange"] = _set_value(line, "set tcp-portrange ")
-            elif line.startswith("set udp-portrange "):
-                current["udp-portrange"] = _set_value(line, "set udp-portrange ")
-            elif line.startswith("set protocol "):
-                current["protocol"] = _set_value(line, "set protocol ")
-            elif line == "next":
-                if section == "policy":
-                    policies.append(current)
-                elif section == "address":
-                    address_objects[current["name"]] = current
-                elif section == "addrgrp":
-                    address_groups[current["name"]] = current
-                elif section == "service":
-                    service_objects[current["name"]] = current
-                elif section == "service_group":
-                    service_groups[current["name"]] = current
-                current = None
-
-    for policy in policies:
-        policy["_address_objects"] = address_objects
-        policy["_address_groups"] = address_groups
-        policy["_service_objects"] = service_objects
-        policy["_service_groups"] = service_groups
-
-    return policies, None
+    config, error = parse_fortinet_config(filepath)
+    if error:
+        return None, error
+    return config["policies"], None
 
 
 # ── Core checks ───────────────────────────────────────────────────────────────
@@ -420,9 +631,7 @@ def check_any_any_forti(policies):
         if p.get("status") == "disable":
             continue
         name = _policy_name(p)
-        src = _expanded_srcaddr(p)
-        dst = _expanded_dstaddr(p)
-        if p.get("action") == "accept" and _is_broad(src) and _is_broad(dst):
+        if p.get("action") == "accept" and normalize_policy(p).any_to_any:
             findings.append(
                 _f(
                     "HIGH",
@@ -495,10 +704,11 @@ def check_missing_logging_forti(policies):
 
 def check_deny_all_forti(policies):
     has_deny_all = any(
-        p.get("action") == "deny"
-        and _is_broad(_expanded_srcaddr(p))
-        and _is_broad(_expanded_dstaddr(p))
-        for p in policies
+        rule.enabled
+        and rule.action == "deny"
+        and rule.any_to_any
+        and (rule.service.all or not p.get("service"))
+        for p, rule in ((p, normalize_policy(p)) for p in policies)
     )
     if has_deny_all:
         return []
@@ -537,6 +747,8 @@ def check_redundant_rules_forti(policies):
     findings = []
     seen = []
     for p in policies:
+        if p.get("status") == "disable":
+            continue
         name = _policy_name(p)
         sig = (
             tuple(sorted(p.get("srcintf", []))),
@@ -547,6 +759,11 @@ def check_redundant_rules_forti(policies):
             p.get("action", ""),
             p.get("schedule", ""),
             p.get("nat", ""),
+            p.get("srcaddr-negate", ""),
+            p.get("dstaddr-negate", ""),
+            p.get("service-negate", ""),
+            tuple(sorted(p.get("srcaddr6", []))),
+            tuple(sorted(p.get("dstaddr6", []))),
         )
         if sig in seen:
             findings.append(
@@ -615,6 +832,15 @@ def check_disabled_policies_forti(policies):
     return findings
 
 
+def _matches_nothing(p):
+    """True for a policy that negates "all" and so never matches."""
+    rule = normalize_policy(p)
+    empty = AddressScope()
+    return (p.get("srcaddr-negate") == "enable" and rule.source == empty) or (
+        p.get("dstaddr-negate") == "enable" and rule.destination == empty
+    )
+
+
 def check_any_service_forti(policies):
     findings = []
     for p in policies:
@@ -622,15 +848,20 @@ def check_any_service_forti(policies):
             continue
         name = _policy_name(p)
         action = p.get("action", "")
-        service = _expanded_service(p)
-        if action == "accept" and _is_broad(service):
+        service = normalize_policy(p).service
+        label = (
+            "ALL"
+            if service.all
+            else "/".join(x.upper() for x in ("tcp", "udp") if service.is_full(x))
+        )
+        if action == "accept" and label and not _matches_nothing(p):
             src = ",".join(p.get("srcaddr", []))
             dst = ",".join(p.get("dstaddr", []))
             findings.append(
                 _f(
                     "HIGH",
                     "protocol",
-                    f"[HIGH] Policy '{name}' allows ALL services: {src} \u2192 {dst}",
+                    f"[HIGH] Policy '{name}' allows ALL{'' if label == 'ALL' else ' ' + label} services: {src} \u2192 {dst}",
                     "Replace the ALL service with an enumerated list of required services only. "
                     "Allowing all services expands the attack surface to every protocol and port number.",
                     id="CASHEL-FORTINET-PROTOCOL-001",
@@ -663,10 +894,13 @@ def check_insecure_services_forti(policies):
             continue
         name = _policy_name(p)
         action = p.get("action", "")
-        service = {s.upper() for s in _expanded_service(p)}
-        bad = service & _INSECURE_SERVICES
-        if "TCP/23" in service:
-            bad.add("TELNET")
+        service = normalize_policy(p).service
+        bad = {
+            label
+            for label, proto, port in _INSECURE_PORTS
+            # A rule opening the whole protocol is reported by the ALL check.
+            if service.allows(proto, port) and not service.is_full(proto)
+        }
         if action == "accept" and bad:
             findings.append(
                 _f(
@@ -782,11 +1016,149 @@ def check_missing_utm_forti(policies):
     return findings
 
 
+_WAN_NAME_RE = re.compile(r"^(?:wan\d*|internet|outside|untrust)$", re.IGNORECASE)
+
+
+def _is_wan(interface):
+    role = interface.get("role", "").lower()
+    return role == "wan" or _WAN_NAME_RE.match(interface["name"]) is not None
+
+
+def _admins_restricted(admins):
+    """True when every administrator is limited to specific source addresses."""
+    if not admins:
+        return False
+    for admin in admins:
+        hosts = [
+            AddressScope.network(value)
+            for key, value in admin.items()
+            if re.fullmatch(r"(?:ip6-)?trusthost\d+", key)
+        ]
+        if not hosts or any(h is None or h.is_broad for h in hosts):
+            return False
+    return True
+
+
+def check_management_access_forti(interfaces, admins=None):
+    """Flag cleartext management anywhere, and any management on a WAN interface."""
+    findings = []
+    restricted = _admins_restricted(admins or [])
+    for interface in interfaces:
+        if interface.get("status") == "down":
+            continue
+        name = interface["name"]
+        access = {v.lower() for v in interface.get("allowaccess", [])}
+        wan = _is_wan(interface)
+        cleartext = sorted(access & {"telnet", "http"})
+        encrypted = sorted(access & {"ssh", "https"}) if wan and not restricted else []
+        evidence = (
+            f"interface={name}; role={interface.get('role') or 'unset'}; "
+            f"allowaccess={' '.join(interface.get('allowaccess', []))}"
+        )
+        kept = " ".join(
+            v
+            for v in interface.get("allowaccess", [])
+            if v.lower() not in {*cleartext, *encrypted}
+        )
+        common = {
+            "evidence": evidence,
+            "affected_object": name,
+            "rule_name": name,
+            "confidence": "high",
+            "suggested_commands": [
+                "config system interface",
+                f'  edit "{name}"',
+                f"    set allowaccess {kept}" if kept else "    unset allowaccess",
+                "  next",
+                "end",
+            ],
+            "rollback": "Restore the previous allowaccess line if approved management access is interrupted.",
+            "metadata": {
+                "interface": name,
+                "role": interface.get("role", ""),
+                "allowaccess": interface.get("allowaccess", []),
+                "wan": wan,
+                "admins_restricted_by_trusthost": restricted,
+            },
+        }
+        if cleartext:
+            severity = (
+                "CRITICAL" if wan else "HIGH" if "telnet" in cleartext else "MEDIUM"
+            )
+            labels = ", ".join(v.upper() for v in cleartext)
+            findings.append(
+                _f(
+                    severity,
+                    "protocol",
+                    f"[{severity}] Interface '{name}' allows cleartext management: {labels}",
+                    "Remove telnet and http from allowaccess. Use SSH and HTTPS from admin networks only.",
+                    id="CASHEL-FORTINET-PROTOCOL-003",
+                    title="Fortinet interface allows cleartext management",
+                    impact="Administrator credentials can be read by anyone on the path to this interface.",
+                    verification="Confirm telnet and http are gone from allowaccess, then re-run the audit.",
+                    **common,
+                )
+            )
+        if encrypted:
+            labels = ", ".join(v.upper() for v in encrypted)
+            findings.append(
+                _f(
+                    "HIGH",
+                    "exposure",
+                    f"[HIGH] WAN interface '{name}' allows management from any address: {labels}",
+                    "Remove management access from the WAN interface. If remote administration is required, "
+                    "use a VPN or set trusted hosts on every administrator account.",
+                    id="CASHEL-FORTINET-EXPOSURE-002",
+                    title="Fortinet management exposed on a WAN interface",
+                    impact="FortiGate management services on the internet are a common target for exploits and password guessing.",
+                    verification="Confirm management is unreachable from outside, then re-run the audit.",
+                    **common,
+                )
+            )
+    return findings
+
+
+def check_undefined_names_forti(policies):
+    """One low finding when accept policies use names the config never defines."""
+    affected = []
+    for p in policies:
+        rule = normalize_policy(p)
+        names = [n for n in rule.unresolved if not n.startswith("@")]
+        if rule.enabled and rule.action == "allow" and names:
+            affected.append((p, names))
+    if not affected:
+        return []
+    names = list(dict.fromkeys(n for _, found in affected for n in found))
+    shown = ", ".join(names[:5]) + (" and others" if len(names) > 5 else "")
+    return [
+        _f(
+            "LOW",
+            "coverage",
+            f"[LOW] {len(affected)} accept policy(ies) use names this config does not define: {shown}",
+            "Audit a full configuration backup so every object can be checked. "
+            "Until then, treat these policies as not fully reviewed.",
+            id="CASHEL-FORTINET-COVERAGE-001",
+            title="Policies refer to undefined objects",
+            evidence=_policy_evidence(affected[0][0]),
+            affected_object="object definitions",
+            rule_name="undefined objects",
+            confidence="high",
+            impact="A policy that uses an undefined object may be broader than the audit can show.",
+            verification="Re-run the audit on a full configuration backup.",
+            rollback="Nothing to roll back. This finding does not call for a device change.",
+            metadata={
+                **_policy_metadata(affected[0][0]),
+                "undefined_names": names[:50],
+            },
+        )
+    ]
+
+
 # ── Audit entrypoint ─────────────────────────────────────────────────────────
 
 
 def audit_fortinet(filepath):
-    policies, error = parse_fortinet(filepath)
+    config, error = parse_fortinet_config(filepath)
     if error:
         return [
             _f(
@@ -803,7 +1175,8 @@ def audit_fortinet(filepath):
             )
         ], []
 
-    findings = []
+    policies = config["policies"]
+    findings = incomplete_findings(config["problems"], "fortinet")
     findings += check_any_any_forti(policies)
     findings += check_missing_logging_forti(policies)
     findings += check_deny_all_forti(policies)
@@ -813,4 +1186,6 @@ def audit_fortinet(filepath):
     findings += check_insecure_services_forti(policies)
     findings += check_missing_names_forti(policies)
     findings += check_missing_utm_forti(policies)
+    findings += check_management_access_forti(config["interfaces"], config["admins"])
+    findings += check_undefined_names_forti(policies)
     return findings, policies

@@ -110,6 +110,8 @@ cashel gate --file fw.cfg --baseline approved/fw.cfg
 
 **Exit codes:** `0` gate passed · `1` gate violation · `2` usage or input error.
 
+A config that could not be read in full has no score and always fails, with the violation rule `audit_incomplete`. A baseline that could not be read in full exits with `2`.
+
 The `--json` document includes provenance — `config_sha256`, config size,
 engine version, and timestamp — so any verdict can be reproduced from the
 same input. Same config + same policy + same engine version ⇒ same result.

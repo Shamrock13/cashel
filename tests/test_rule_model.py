@@ -1,0 +1,469 @@
+"""Rules must be judged by what they match, not by how they are spelled."""
+
+import json
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from cashel.audit_engine import (  # noqa: E402
+    _build_summary,
+    run_compliance_checks,
+    run_vendor_audit,
+)
+from cashel.gate import evaluate_gate  # noqa: E402
+from cashel.main import app  # noqa: E402
+from cashel.models.rules import (  # noqa: E402
+    AddressScope,
+    ServiceScope,
+    parse_port_list,
+    port_operator_ranges,
+)
+
+DENY = "access-list OUT extended deny ip any any log\n"
+ZERO = "0.0.0.0 0.0.0.0"
+
+
+@pytest.fixture
+def audit(tmp_path):
+    def _audit(vendor, text, compliance=None):
+        path = tmp_path / "config.txt"
+        path.write_text(text)
+        findings, parse, extra = run_vendor_audit(vendor, str(path))
+        if compliance:
+            return run_compliance_checks(vendor, compliance, parse, extra, str(path))
+        return findings
+
+    return _audit
+
+
+def ids(findings):
+    return [f["id"] for f in findings]
+
+
+# ── Model ─────────────────────────────────────────────────────────────────────
+
+
+def test_address_scope_spellings_of_any():
+    for text in ("0.0.0.0/0", "0.0.0.0 0.0.0.0", "::/0"):
+        assert AddressScope.network(text).is_any
+    halves = [AddressScope.network("0.0.0.0/1"), AddressScope.network("128.0.0.0/1")]
+    assert AddressScope.union(halves).is_any
+    assert AddressScope.network("2000::/3").is_broad
+    assert not AddressScope.network("10.0.0.0/8").is_broad
+    assert AddressScope.network("not-an-address") is None
+
+
+def test_address_scope_negate_and_subtract():
+    ten = AddressScope.network("10.0.0.0/8")
+    assert ten.negate().is_broad and not ten.negate().is_any
+    assert AddressScope.any().negate() == AddressScope()
+    assert ten.negate().negate() == ten
+    assert not AddressScope.any4().subtract(ten).covers(ten)
+
+
+def test_address_scope_covers_is_never_assumed_for_unknown_names():
+    unknown = AddressScope.unknown("HR")
+    assert AddressScope.any().covers(unknown)
+    assert unknown.covers(unknown)
+    assert not AddressScope.network("10.0.0.0/8").covers(unknown)
+
+
+def test_service_scope_ranges():
+    assert ServiceScope.of("tcp", port_operator_ranges("range", ["20", "25"])).allows(
+        "tcp", 23
+    )
+    not_ssh = ServiceScope.of("tcp", port_operator_ranges("neq", ["ssh"]))
+    assert not_ssh.allows("tcp", 23) and not not_ssh.allows("tcp", 22)
+    assert ServiceScope.of("6").is_full("tcp")
+    assert ServiceScope.of("ip").all
+    assert not ServiceScope.of("tcp").allows("udp", 53)
+    assert parse_port_list("80, 443,8000-8010") == ((80, 80), (443, 443), (8000, 8010))
+    assert parse_port_list("90-80") is None
+
+
+# ── ASA: the false-clean table from the improvement plan ──────────────────────
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (f"access-list OUT extended permit ip {ZERO} {ZERO} log\n", "EXPOSURE-001"),
+        (
+            "object network ALL\n subnet 0.0.0.0 0.0.0.0\n"
+            "access-list OUT extended permit ip object ALL object ALL log\n",
+            "EXPOSURE-001",
+        ),
+        ("access-list OUT extended permit tcp any any log\n", "EXPOSURE-003"),
+        ("access-list OUT extended permit tcp any any eq 22 log\n", "EXPOSURE-004"),
+        ("access-list OUT extended permit tcp any any eq 3389 log\n", "EXPOSURE-004"),
+        (
+            "object service ALLIP\n service ip\n"
+            "access-list OUT extended permit object ALLIP any any log\n",
+            "EXPOSURE-001",
+        ),
+        (
+            "access-list OUT extended permit tcp any host 10.0.0.1 range 20 25 log\n",
+            "PROTOCOL-002",
+        ),
+        (
+            "access-list OUT extended permit tcp any host 10.0.0.1 eq telnet log\n",
+            "PROTOCOL-002",
+        ),
+        ("ssh 0.0.0.0 0.0.0.0 outside\n", "EXPOSURE-005"),
+        ("http server enable\nhttp 0.0.0.0 0.0.0.0 outside\n", "EXPOSURE-006"),
+        ("snmp-server community public\n", "PROTOCOL-003"),
+        (
+            "access-list IN extended permit tcp host 1.1.1.1 host 2.2.2.2 eq 443 log\n",
+            "HYGIENE-001",
+        ),
+    ],
+)
+@pytest.mark.parametrize("vendor", ["asa", "ftd"])
+def test_cisco_false_clean_table(audit, vendor, config, expected):
+    findings = audit(vendor, config + DENY)
+    if vendor == "ftd" and expected == "PROTOCOL-003":
+        # FTD already reports every community string under its own check.
+        assert any("community string" in f["message"] for f in findings)
+        return
+    assert f"CASHEL-{vendor.upper()}-{expected}" in ids(findings)
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        # Both halves of IPv4 in one group
+        "object-group network HALVES\n network-object 0.0.0.0 128.0.0.0\n"
+        " network-object 128.0.0.0 128.0.0.0\n"
+        "access-list OUT extended permit ip object-group HALVES any log\n",
+        # The object header repeats for its nat statement in a running config
+        "object network ALL\n subnet 0.0.0.0 0.0.0.0\n"
+        "object network ALL\n nat (inside,outside) dynamic interface\n"
+        "access-list OUT extended permit ip object ALL any log\n",
+        # IPv6 prefixes are one token, not an address and a mask
+        "access-list OUT extended permit ip ::/0 ::/0 log\n",
+        "object-group protocol ANYIP\n protocol-object ip\n"
+        "access-list OUT extended permit object-group ANYIP any any log\n",
+    ],
+)
+def test_asa_other_spellings_of_any_any(audit, rule):
+    assert "CASHEL-ASA-EXPOSURE-001" in ids(audit("asa", rule + DENY))
+
+
+def test_asa_source_port_is_not_read_as_the_destination(audit):
+    findings = audit(
+        "asa",
+        "access-list OUT extended permit tcp any eq 23 host 10.0.0.1 eq 443 log\n"
+        + DENY,
+    )
+    assert findings == []
+
+
+def test_asa_inactive_rules_are_not_live_exposure(audit):
+    assert audit("asa", "access-list OUT permit ip any any inactive\n" + DENY) == []
+
+
+def test_asa_telnet_timeout_grants_no_access(audit):
+    config = "telnet timeout 5\n" + DENY
+    assert audit("asa", config) == []
+    assert not any("Telnet" in m for m in audit("asa", config, compliance="cis"))
+    assert "CASHEL-ASA-PROTOCOL-001" in ids(
+        audit("asa", "telnet 10.0.0.0 255.0.0.0 inside\n" + DENY)
+    )
+
+
+def test_asa_log_keyword_must_be_an_option_not_part_of_a_name(audit):
+    config = (
+        "object network CATALOG\n host 10.0.0.1\n"
+        "access-list OUT extended permit tcp host 10.0.0.2 object CATALOG eq 443{}\n"
+    )
+    assert "CASHEL-ASA-LOGGING-001" in ids(audit("asa", config.format("") + DENY))
+    assert "CASHEL-ASA-LOGGING-001" in ids(
+        audit("asa", config.format(" log disable") + DENY)
+    )
+    assert audit("asa", config.format(" log") + DENY) == []
+
+
+def test_asa_only_applied_acls_need_a_deny_all(audit):
+    findings = audit(
+        "asa",
+        "access-list VPN extended permit ip 10.1.0.0 255.255.0.0 10.2.0.0 255.255.0.0 log\n"
+        + DENY
+        + "access-group OUT in interface outside\n",
+    )
+    assert findings == []
+
+
+def test_asa_different_ranges_are_not_duplicates(audit):
+    line = "access-list OUT extended permit tcp host 1.1.1.1 host 2.2.2.2 range 8000 {} log\n"
+    findings = audit("asa", line.format(8010) + line.format(8020) + DENY)
+    assert findings == []
+
+
+def test_asa_custom_snmp_community_is_redacted(audit):
+    findings = audit("asa", "snmp-server community s3cretRO\n" + DENY)
+    assert ids(findings) == ["CASHEL-ASA-PROTOCOL-004"]
+    assert "s3cretRO" not in json.dumps(findings)
+
+
+def test_ftd_reads_advanced_access_rules(audit):
+    findings = audit(
+        "ftd",
+        "access-list CSM_FW_ACL_ advanced permit tcp ifc outside any ifc inside any eq telnet"
+        " rule-id 1 event-log flow-end\n",
+    )
+    assert "CASHEL-FTD-PROTOCOL-002" in ids(findings)
+    assert "CASHEL-FTD-LOGGING-001" not in ids(findings)
+
+
+@pytest.mark.parametrize("framework", ["cis", "pci", "nist", "hipaa", "soc2", "stig"])
+def test_cisco_compliance_uses_the_same_rule_model(audit, framework):
+    spelled = audit("asa", "access-list OUT permit ip any any log\n" + DENY, framework)
+    masked = audit(
+        "asa", f"access-list OUT permit ip {ZERO} {ZERO} log\n" + DENY, framework
+    )
+    assert spelled == masked
+
+
+# ── Fortinet ──────────────────────────────────────────────────────────────────
+
+
+def forti(policy="", *, objects="", interface=""):
+    return f"""{objects}{interface}config firewall policy
+    edit 1
+        set name "p1"
+        set srcintf "lan"
+        set dstintf "dmz"
+        set srcaddr "all"
+        set dstaddr "all"
+        set action accept
+        set schedule "always"
+        set service "HTTPS"
+        set logtraffic all
+        {policy}
+    next
+    edit 99
+        set name "deny"
+        set srcintf "any"
+        set dstintf "any"
+        set srcaddr "all"
+        set dstaddr "all"
+        set schedule "always"
+        set service "ALL"
+        set logtraffic all
+    next
+end
+"""
+
+
+def test_forti_management_on_wan(audit):
+    interface = (
+        'config system interface\n    edit "wan1"\n'
+        "        config ipv6\n            set ip6-allowaccess ping\n        end\n"
+        "        set allowaccess ping https telnet http\n    next\nend\n"
+    )
+    findings = audit("fortinet", forti(interface=interface))
+    assert "CASHEL-FORTINET-PROTOCOL-003" in ids(findings)
+    assert "CASHEL-FORTINET-EXPOSURE-002" in ids(findings)
+
+    trusted = (
+        'config system admin\n    edit "admin"\n'
+        "        set trusthost1 10.0.0.0 255.0.0.0\n    next\nend\n"
+    )
+    findings = audit("fortinet", forti(interface=interface + trusted))
+    assert "CASHEL-FORTINET-EXPOSURE-002" not in ids(findings)
+    assert "CASHEL-FORTINET-PROTOCOL-003" in ids(findings)
+
+
+def test_forti_negated_all_is_not_any(audit):
+    findings = audit("fortinet", forti("set srcaddr-negate enable"))
+    assert "CASHEL-FORTINET-EXPOSURE-001" not in ids(findings)
+
+
+def test_forti_negating_a_small_network_is_still_open(audit):
+    objects = (
+        'config firewall address\n    edit "LAN"\n'
+        "        set subnet 10.0.0.0 255.0.0.0\n    next\nend\n"
+    )
+    policy = 'set srcaddr "LAN"\n        set srcaddr-negate enable'
+    findings = audit("fortinet", forti(policy, objects=objects))
+    assert "CASHEL-FORTINET-EXPOSURE-001" in ids(findings)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "set subnet 0.0.0.0 0.0.0.0",
+        "set type iprange\n        set start-ip 0.0.0.0\n        set end-ip 255.255.255.255",
+        'set comment "FortiOS omits the default subnet, 0.0.0.0/0"',
+    ],
+)
+def test_forti_address_objects_that_mean_everything(audit, body):
+    objects = (
+        f'config firewall address\n    edit "WIDE"\n        {body}\n    next\nend\n'
+    )
+    policy = 'set srcaddr "WIDE"\n        set dstaddr "WIDE"'
+    findings = audit("fortinet", forti(policy, objects=objects))
+    assert "CASHEL-FORTINET-EXPOSURE-001" in ids(findings)
+
+
+def test_forti_service_ranges_and_whole_protocols(audit):
+    objects = (
+        'config firewall service custom\n    edit "RANGE"\n'
+        "        set tcp-portrange 20-25:1024-65535\n    next\nend\n"
+    )
+    findings = audit("fortinet", forti('set service "RANGE"', objects=objects))
+    insecure = next(f for f in findings if f["id"] == "CASHEL-FORTINET-PROTOCOL-002")
+    assert insecure["metadata"]["insecure_services"] == ["FTP", "TELNET"]
+    findings = audit("fortinet", forti('set service "ALL_TCP"'))
+    assert "CASHEL-FORTINET-PROTOCOL-001" in ids(findings)
+
+
+def test_forti_default_action_counts_as_deny(audit):
+    # Policy 99 has no "set action" line, which is how FortiOS prints a deny.
+    assert "CASHEL-FORTINET-HYGIENE-001" not in ids(audit("fortinet", forti()))
+
+
+def test_forti_policies_on_other_interfaces_are_not_shadowed(audit):
+    config = (
+        forti()
+        .replace('"deny"', '"other"')
+        .replace('set srcintf "any"', 'set srcintf "guest"')
+    )
+    assert "CASHEL-FORTINET-REDUNDANCY-001" not in ids(audit("fortinet", config))
+
+
+def test_forti_compliance_ignores_disabled_policies(audit):
+    def any_any(policy):
+        found = audit("fortinet", forti(policy), "cis")
+        return any("Control 1" in m for m in found)
+
+    assert any_any("")
+    assert not any_any("set status disable")
+    assert not any_any("set srcaddr-negate enable")
+
+
+# ── Palo Alto ─────────────────────────────────────────────────────────────────
+
+
+def palo(extra="", *, source="any", objects="", service="any"):
+    return f"""<config version="11.1.0"><devices><entry name="l"><vsys><entry name="v">
+{objects}<rulebase><security><rules>
+<entry name="r1">{extra}<from><member>u</member></from><to><member>t</member></to>
+<source><member>{source}</member></source><destination><member>any</member></destination>
+<application><member>web-browsing</member></application>
+<service><member>{service}</member></service><action>allow</action><log-end>yes</log-end>
+<description>d</description><profile-setting><group><member>g</member></group></profile-setting>
+</entry>
+<entry name="last"><from><member>any</member></from><to><member>any</member></to>
+<source><member>any</member></source><destination><member>any</member></destination>
+<application><member>any</member></application><service><member>any</member></service>
+<action>drop</action><log-end>yes</log-end></entry>
+</rules></security></rulebase></entry></vsys></entry></devices></config>"""
+
+
+WIDE = (
+    '<address><entry name="WIDE"><ip-netmask>0.0.0.0/0</ip-netmask></entry></address>'
+)
+
+
+def test_palo_disabled_rule_is_not_live_exposure(audit):
+    assert audit("paloalto", palo("<disabled>yes</disabled>")) == []
+    for framework in ("cis", "pci", "nist", "hipaa", "soc2", "stig"):
+        found = audit("paloalto", palo("<disabled>yes</disabled>"), framework)
+        assert not any("r1" in m for m in found), framework
+
+
+def test_palo_object_covering_everything_is_any(audit):
+    findings = audit("paloalto", palo(source="WIDE", objects=WIDE))
+    assert "CASHEL-PA-EXPOSURE-001" in ids(findings)
+
+
+def test_palo_negated_source(audit):
+    negated = "<negate-source>yes</negate-source>"
+    assert "CASHEL-PA-EXPOSURE-001" not in ids(audit("paloalto", palo(negated)))
+    assert "CASHEL-PA-EXPOSURE-001" in ids(
+        audit("paloalto", palo(negated, source="10.0.0.0/8"))
+    )
+
+
+def test_palo_service_object_covering_every_port(audit):
+    objects = (
+        '<service><entry name="EVERY"><protocol><tcp><port>0-65535</port></tcp>'
+        "</protocol></entry></service>"
+    )
+    findings = audit("paloalto", palo(service="EVERY", objects=objects))
+    assert "CASHEL-PA-EXPOSURE-003" in ids(findings)
+
+
+def test_palo_hipaa_reads_the_real_rule(audit):
+    found = audit("paloalto", palo(), "hipaa")
+    assert any("any-to-any" in m for m in found)
+    assert not any("deny-all" in m or "missing" in m for m in found)
+
+
+# ── Incomplete audits ─────────────────────────────────────────────────────────
+
+
+INCOMPLETE = {
+    "asa-refused": ("asa", "ERROR: % Invalid input detected at '^' marker.\n"),
+    "asa-cut-line": ("asa", "access-list OUT extended permit ip any\n" + DENY),
+    "asa-cut-file": ("asa", ": Saved\n:\nASA Version 9.18(4)\nhostname fw\n" + DENY),
+    "asa-pager": ("asa", "hostname fw\n<--- More --->\n" + DENY),
+    "ftd-refused": ("ftd", "Permission denied\n"),
+    "forti-refused": ("fortinet", "Command fail. Return code -61\n"),
+    "forti-cut-file": ("fortinet", forti()[:-40]),
+    "palo-brace-format": ("paloalto", "config {\n  devices {\n  }\n}\n"),
+    "palo-no-rules": ("paloalto", "<config><mgt-config/></config>"),
+    "palo-api-error": ("paloalto", '<response status="error"><msg/></response>'),
+    "junos-refused": ("juniper", "error: permission denied\n"),
+    "junos-cut-file": ("juniper", "system {\n  host-name srx;\n}\nsecurity {\n"),
+    "pfsense-no-filter": ("pfsense", "<pfsense><system/></pfsense>"),
+    "aws-empty": ("aws", "[]"),
+    "aws-bad-json": ("aws", '{"SecurityGroups": ['),
+    "azure-empty": ("azure", '{"value": []}'),
+    "gcp-bad-json": ("gcp", "[{"),
+    "iptables-refused": ("iptables", "Permission denied\n"),
+    "iptables-cut-file": ("iptables", "*filter\n:INPUT DROP [0:0]\n-A INPUT -j LOG\n"),
+    "nftables-cut-file": ("nftables", "table inet filter {\n chain input {\n"),
+}
+
+
+@pytest.mark.parametrize("name", INCOMPLETE)
+def test_failed_or_partial_read_has_no_score(audit, name):
+    findings = audit(*INCOMPLETE[name])
+    summary = _build_summary(findings)
+    assert summary["status"] == "incomplete"
+    assert summary["score"] is None
+    assert summary["incomplete_reasons"]
+
+    result = evaluate_gate(findings, fail_on="critical")
+    assert not result["passed"]
+    assert "audit_incomplete" in [v["rule"] for v in result["violations"]]
+
+
+def test_complete_asa_capture_keeps_its_score(audit):
+    config = f": Saved\n:\nASA Version 9.18(4)\nhostname fw\n{DENY}: end\n"
+    summary = _build_summary(audit("asa", config))
+    assert (summary["status"], summary["score"]) == ("complete", 100)
+
+
+def test_undefined_names_are_reported_without_hiding_the_score(audit):
+    findings = audit(
+        "asa",
+        "access-list OUT extended permit ip object GONE host 10.0.0.1 log\n" + DENY,
+    )
+    assert ids(findings) == ["CASHEL-ASA-COVERAGE-001"]
+    assert findings[0]["metadata"]["undefined_names"] == ["GONE"]
+    assert _build_summary(findings)["score"] == 100
+
+
+def test_gate_refuses_an_incomplete_baseline(tmp_path):
+    good, bad = tmp_path / "good.txt", tmp_path / "bad.txt"
+    good.write_text(DENY)
+    bad.write_text("Permission denied\n")
+    with pytest.raises(SystemExit) as exc:
+        app(["gate", "-f", str(good), "-b", str(bad), "-v", "asa"])
+    assert exc.value.code == 2

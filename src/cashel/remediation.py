@@ -502,13 +502,14 @@ def plan_to_markdown(plan: dict) -> str:
 
     summary = plan.get("summary", {})
     if summary:
-        score = summary.get("score", "N/A")
+        score = summary.get("score")
+        score_text = "N/A (audit incomplete)" if score is None else f"{score}/100"
         lines.extend(
             [
                 "",
                 "| Metric | Value |",
                 "|--------|-------|",
-                f"| Score | {score}/100 |",
+                f"| Score | {score_text} |",
                 f"| High Severity | {summary.get('high', 0)} |",
                 f"| Medium Severity | {summary.get('medium', 0)} |",
                 f"| Total Findings | {summary.get('total', 0)} |",
@@ -638,7 +639,7 @@ def plan_to_pdf(plan: dict, output_path: str) -> str:
         source = plan.get("summary", {}) or {}
         total = int(source.get("total", sum(counts.values())) or sum(counts.values()))
         score = source.get("score")
-        if score is None:
+        if score is None and source.get("status") != "incomplete":
             score = max(
                 0,
                 100

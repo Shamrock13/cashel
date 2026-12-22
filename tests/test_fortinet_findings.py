@@ -127,9 +127,13 @@ def test_fortinet_full_audit_preserves_count_severity_and_legacy_strings():
     )
 
     assert policies
-    assert len(findings) == 12
+    assert len(findings) == 13
     assert sum(1 for f in findings if f["severity"] == "HIGH") == 5
     assert sum(1 for f in findings if f["severity"] == "MEDIUM") == 7
+    # The sample uses "WebServer" without defining it.
+    assert [f["id"] for f in findings if f["severity"] == "LOW"] == [
+        "CASHEL-FORTINET-COVERAGE-001"
+    ]
     assert all(validate_finding_shape(f) == [] for f in findings)
 
     strings = _findings_to_strings(findings)
@@ -211,6 +215,7 @@ def test_explicit_deny_all_suppresses_missing_deny_all():
                 action="deny",
                 srcaddr=["all"],
                 dstaddr=["all"],
+                service=["ALL"],
             ),
         ]
     )
@@ -640,6 +645,14 @@ end
 def test_safe_fortinet_sample_has_no_prioritized_policy_findings():
     findings, _parse, policies = _audit_text(
         """
+config firewall address
+    edit "TrustedUsers"
+        set subnet 10.1.0.0 255.255.0.0
+    next
+    edit "ApprovedSaaS"
+        set subnet 203.0.113.0 255.255.255.0
+    next
+end
 config firewall policy
     edit 10
         set name "Specific Outbound Web"

@@ -37,7 +37,7 @@ VENDOR_FIDELITY: dict[str, dict] = {
         "display": "Fortinet FortiGate",
         "maturity": "mature",
         "enrichment": "full",
-        "notes": "Policy-backed findings fully enriched; no management-plane parsing yet.",
+        "notes": "Policy-backed findings fully enriched; interface management access is checked, other management settings are not.",
     },
     "paloalto": {
         "display": "Palo Alto Networks",

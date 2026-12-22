@@ -101,7 +101,7 @@ Future stable findings should include:
 - at least one scope field, preferably `affected_object` or `rule_name`
 - evidence whenever the parser can identify a source rule, object, line, or setting
 
-`NormalizedRule` is still planned. Until it exists, vendor-specific scope and parser details should live in `metadata` without breaking existing consumers.
+`NormalizedRule` (`src/cashel/models/rules.py`) covers Cisco ASA/FTD, Fortinet, and Palo Alto. For the other vendors, vendor-specific scope and parser details should live in `metadata` without breaking existing consumers.
 
 ## Consumer Expectations
 

@@ -116,7 +116,8 @@ def evaluate_gate(
     for f in findings:
         counts[finding_severity(f)] += 1
 
-    score = _build_summary(findings)["score"]
+    summary = _build_summary(findings)
+    score = summary["score"]
     threshold = SEVERITY_ORDER[fail_on]
     violations = []
     baseline = None
@@ -156,7 +157,15 @@ def evaluate_gate(
                 ),
             }
         )
-    if min_score is not None and score < min_score:
+    if summary["incomplete_reasons"]:
+        # A partial read cannot prove a config is safe, so it never passes.
+        violations.append(
+            {
+                "rule": "audit_incomplete",
+                "message": "; ".join(summary["incomplete_reasons"]),
+            }
+        )
+    if min_score is not None and score is not None and score < min_score:
         violations.append(
             {
                 "rule": "min_score",
@@ -166,6 +175,7 @@ def evaluate_gate(
 
     result = {
         "passed": not violations,
+        "status": summary["status"],
         "score": score,
         "counts": counts,
         "violations": violations,

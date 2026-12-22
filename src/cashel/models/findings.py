@@ -139,6 +139,36 @@ def make_finding(
     return finding_to_dict(finding)
 
 
+# Marks a finding that means "this config was not read in full". Any finding whose
+# message carries it leaves the audit without a score.
+INCOMPLETE_TAG = "[ERROR]"
+
+
+def incomplete_findings(reasons: list[str], vendor: str) -> list[dict[str, Any]]:
+    """Build the audit-incomplete finding for a failed or partial read."""
+    if not reasons:
+        return []
+    detail = "; ".join(reasons)
+    return [
+        make_finding(
+            "HIGH",
+            "parse",
+            f"{INCOMPLETE_TAG} Audit incomplete: {detail}",
+            "Export the full configuration again and re-run the audit.",
+            id=f"CASHEL-{vendor.upper()}-PARSE-002",
+            vendor=vendor,
+            title="Audit incomplete",
+            evidence=detail,
+            affected_object="configuration file",
+            confidence="high",
+            impact="Rules that were not read cannot be checked, so no score is given.",
+            verification="Confirm the file is a complete export from the device, then re-run the audit.",
+            rollback="Nothing to roll back. This finding does not call for a device change.",
+            metadata={"incomplete": True, "reasons": reasons},
+        )
+    ]
+
+
 def validate_finding_shape(finding: Any) -> list[str]:
     """Return non-fatal shape problems for tests and QA checks.
 

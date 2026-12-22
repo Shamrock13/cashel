@@ -105,16 +105,19 @@ def latest_entry_for_tag(tag, vendor):
     if not tag:
         return None
     conn = get_conn()
-    row = conn.execute(
+    rows = conn.execute(
         """
         SELECT * FROM audits WHERE tag=? AND vendor=?
-        ORDER BY timestamp DESC, version DESC LIMIT 1
+        ORDER BY timestamp DESC, version DESC
         """,
         (tag, vendor),
-    ).fetchone()
-    if row is None:
-        return None
-    return _row_to_dict(row)
+    )
+    for row in rows:
+        entry = _row_to_dict(row)
+        # An incomplete audit is missing findings, so it is not a fair baseline.
+        if (entry.get("summary") or {}).get("status") != "incomplete":
+            return entry
+    return None
 
 
 def list_archive():
