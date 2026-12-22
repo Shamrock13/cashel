@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 
 from .db import get_conn
-from .gate import config_provenance
+from .gate import compare_findings, config_provenance
 
 
 # ── Persistence ───────────────────────────────────────────────────────────────
@@ -120,6 +120,12 @@ def latest_entry_for_tag(tag, vendor):
     return None
 
 
+def latest_audit_at():
+    """Timestamp of the newest archived audit, or None."""
+    row = get_conn().execute("SELECT MAX(timestamp) AS ts FROM audits").fetchone()
+    return row["ts"]
+
+
 def list_archive():
     """Return all archived entries sorted newest-first."""
     conn = get_conn()
@@ -160,6 +166,7 @@ def compare_entries(id_a, id_b):
       delta                  – {high, medium, total}  (positive = more issues)
       new_findings           – issues in B not in A
       resolved_findings      – issues in A not in B
+      escalated_findings     – issues in both that are more severe in B
       improved               – bool (total delta < 0)
     """
     entry_a = get_entry(id_a)
@@ -175,13 +182,12 @@ def compare_entries(id_a, id_b):
 
     s_a, s_b = entry_a["summary"], entry_b["summary"]
 
-    def _finding_key(finding):
+    changes = compare_findings(entry_b.get("findings", []), entry_a.get("findings", []))
+
+    def _message(finding):
         if isinstance(finding, dict):
             return finding.get("message") or json.dumps(finding, sort_keys=True)
         return str(finding)
-
-    set_a = {_finding_key(f) for f in entry_a.get("findings", [])}
-    set_b = {_finding_key(f) for f in entry_b.get("findings", [])}
 
     return {
         "entry_a": entry_a,
@@ -191,8 +197,12 @@ def compare_entries(id_a, id_b):
             "medium": s_b.get("medium", 0) - s_a.get("medium", 0),
             "total": s_b.get("total", 0) - s_a.get("total", 0),
         },
-        "new_findings": sorted(set_b - set_a),
-        "resolved_findings": sorted(set_a - set_b),
+        "new_findings": sorted(_message(f) for f in changes["new"]),
+        "resolved_findings": sorted(_message(f) for f in changes["resolved"]),
+        "escalated_findings": sorted(
+            f"{_message(c['finding'])} (was {c['from'].upper()})"
+            for c in changes["escalated"]
+        ),
         "improved": s_b.get("total", 0) < s_a.get("total", 0),
     }, None
 

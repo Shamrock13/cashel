@@ -13,6 +13,7 @@ from datetime import datetime
 
 from .crypto import encrypt, decrypt
 from .db import get_conn
+from .schedule_runs import skip_current
 
 VALID_VENDORS = (
     "asa",
@@ -103,8 +104,9 @@ def _decode_password(encoded: str) -> str:
 
 def _strip_password(schedule: dict) -> dict:
     """Return a copy of the schedule dict without the stored password."""
-    s = {k: v for k, v in schedule.items() if k != "password_enc"}
+    s = {k: v for k, v in schedule.items() if not k.endswith("password_enc")}
     s["has_password"] = bool(schedule.get("password_enc"))
+    s["has_enable_password"] = bool(schedule.get("enable_password_enc"))
     return s
 
 
@@ -115,6 +117,7 @@ def _row_to_dict(row) -> dict:
     d["notify_on_critical"] = bool(d.get("notify_on_critical", False))
     d["notify_on_finding"] = bool(d["notify_on_finding"])
     d["notify_on_error"] = bool(d["notify_on_error"])
+    d["notify_on_escalation"] = bool(d["notify_on_escalation"])
     return d
 
 
@@ -154,6 +157,7 @@ def create_schedule(data: dict) -> dict:
         "port": validated["port"],
         "username": str(data.get("username", "")),
         "password_enc": _encode_password(str(data.get("password", ""))),
+        "enable_password_enc": _encode_password(str(data.get("enable_password") or "")),
         "tag": str(data.get("tag", ""))[:64],
         "compliance": validated["compliance"],
         "frequency": validated["frequency"],
@@ -166,28 +170,36 @@ def create_schedule(data: dict) -> dict:
         ),
         "notify_on_finding": bool(data.get("notify_on_finding", False)),
         "notify_on_error": bool(data.get("notify_on_error", False)),
+        "notify_on_escalation": bool(data.get("notify_on_escalation", False)),
         "notify_slack_webhook": str(data.get("notify_slack_webhook", ""))[:512],
         "notify_teams_webhook": str(data.get("notify_teams_webhook", ""))[:512],
         "notify_email": str(data.get("notify_email", ""))[:254],
+        "last_success": None,
         "last_run": None,
         "last_status": None,
         "last_error": None,
         "created_at": created_at,
     }
 
+    # Before the save, so the scheduler cannot run the slot that just passed.
+    skip_current(schedule)
     conn = get_conn()
     conn.execute(
         """
         INSERT INTO schedules (
-            id, name, vendor, host, port, username, password_enc, tag, compliance,
+            id, name, vendor, host, port, username, password_enc, enable_password_enc,
+            tag, compliance,
             frequency, hour, minute, day_of_week, enabled, notify_on_critical,
-            notify_on_finding, notify_on_error, notify_slack_webhook,
+            notify_on_finding, notify_on_error, notify_on_escalation,
+            notify_slack_webhook,
             notify_teams_webhook, notify_email, last_run, last_status, last_error,
             created_at
         ) VALUES (
-            :id, :name, :vendor, :host, :port, :username, :password_enc, :tag,
+            :id, :name, :vendor, :host, :port, :username, :password_enc,
+            :enable_password_enc, :tag,
             :compliance, :frequency, :hour, :minute, :day_of_week,
             :enabled, :notify_on_critical, :notify_on_finding, :notify_on_error,
+            :notify_on_escalation,
             :notify_slack_webhook, :notify_teams_webhook, :notify_email,
             :last_run, :last_status, :last_error, :created_at
         )
@@ -198,6 +210,7 @@ def create_schedule(data: dict) -> dict:
             "notify_on_critical": 1 if schedule["notify_on_critical"] else 0,
             "notify_on_finding": 1 if schedule["notify_on_finding"] else 0,
             "notify_on_error": 1 if schedule["notify_on_error"] else 0,
+            "notify_on_escalation": 1 if schedule["notify_on_escalation"] else 0,
         },
     )
     conn.commit()
@@ -211,6 +224,7 @@ def update_schedule(entry_id: str, data: dict) -> dict | None:
         return None
 
     # Merge incoming data with current values so partial updates still validate.
+    previous = dict(schedule)
     merged = {**schedule, **data}
     validated = _validate_schedule_fields(merged)
 
@@ -222,6 +236,7 @@ def update_schedule(entry_id: str, data: dict) -> dict | None:
         "notify_on_critical",
         "notify_on_finding",
         "notify_on_error",
+        "notify_on_escalation",
         "notify_slack_webhook",
         "notify_teams_webhook",
         "notify_email",
@@ -241,17 +256,28 @@ def update_schedule(entry_id: str, data: dict) -> dict | None:
         schedule["enabled"] = bool(data["enabled"])
     if data.get("password"):
         schedule["password_enc"] = _encode_password(str(data["password"]))
+    if data.get("enable_password"):
+        schedule["enable_password_enc"] = _encode_password(str(data["enable_password"]))
+
+    timing = ("frequency", "hour", "minute", "day_of_week")
+    if schedule["enabled"] and (
+        not previous["enabled"] or any(schedule[k] != previous[k] for k in timing)
+    ):
+        # Before the save, so the scheduler cannot see the new time first.
+        skip_current(schedule)
 
     conn = get_conn()
     conn.execute(
         """
         UPDATE schedules SET
             name=:name, vendor=:vendor, host=:host, port=:port,
-            username=:username, password_enc=:password_enc, tag=:tag,
+            username=:username, password_enc=:password_enc,
+            enable_password_enc=:enable_password_enc, tag=:tag,
             compliance=:compliance, frequency=:frequency, hour=:hour,
             minute=:minute, day_of_week=:day_of_week, enabled=:enabled,
             notify_on_critical=:notify_on_critical,
             notify_on_finding=:notify_on_finding, notify_on_error=:notify_on_error,
+            notify_on_escalation=:notify_on_escalation,
             notify_slack_webhook=:notify_slack_webhook,
             notify_teams_webhook=:notify_teams_webhook, notify_email=:notify_email
         WHERE id=:id
@@ -262,6 +288,7 @@ def update_schedule(entry_id: str, data: dict) -> dict | None:
             "notify_on_critical": 1 if schedule["notify_on_critical"] else 0,
             "notify_on_finding": 1 if schedule["notify_on_finding"] else 0,
             "notify_on_error": 1 if schedule["notify_on_error"] else 0,
+            "notify_on_escalation": 1 if schedule["notify_on_escalation"] else 0,
         },
     )
     conn.commit()
@@ -277,22 +304,42 @@ def delete_schedule(entry_id: str) -> bool:
 
 def record_run(entry_id: str, status: str, error: str | None = None):
     """Update last_run, last_status, last_error after a job executes."""
+    now = datetime.utcnow().isoformat()
     conn = get_conn()
     conn.execute(
         """
-        UPDATE schedules SET last_run=?, last_status=?, last_error=?
+        UPDATE schedules SET last_run=?, last_status=?, last_error=?,
+            last_success=CASE WHEN ?='ok' THEN ? ELSE last_success END
         WHERE id=?
         """,
-        (datetime.utcnow().isoformat(), status, error, entry_id),
+        (now, status, error, status, now, entry_id),
     )
     conn.commit()
 
 
+def record_interrupted(entry_id: str):
+    """Report a run that stopped part way and could not be repeated."""
+    record_run(
+        entry_id,
+        "error",
+        "The scheduler stopped during this audit. Check Audit History, "
+        "then use Run now if the result is missing.",
+    )
+
+
+def _read_secret(entry_id: str, column: str) -> str:
+    row = (
+        get_conn()
+        .execute(f"SELECT {column} FROM schedules WHERE id=?", (entry_id,))
+        .fetchone()
+    )
+    return _decode_password(row[column]) if row and row[column] else ""
+
+
 def get_password(entry_id: str) -> str:
-    conn = get_conn()
-    row = conn.execute(
-        "SELECT password_enc FROM schedules WHERE id=?", (entry_id,)
-    ).fetchone()
-    if row is None:
-        return ""
-    return _decode_password(row["password_enc"])
+    return _read_secret(entry_id, "password_enc")
+
+
+def get_enable_password(entry_id: str) -> str:
+    """Optional Cisco enable password; empty means reuse the login password."""
+    return _read_secret(entry_id, "enable_password_enc")

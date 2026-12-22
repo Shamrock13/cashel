@@ -45,6 +45,7 @@ from cashel.activity_log import (
 from cashel.runtime import DEMO_MODE
 from cashel.reporter import generate_report, write_report_sidecar
 from cashel.settings import get_settings
+from cashel.ssh_connector import SUPPORTED_VENDORS, connect_and_pull
 
 REPORTS_FOLDER = os.environ.get("REPORTS_FOLDER", "/tmp/cashel_reports")
 logger = logging.getLogger(__name__)
@@ -547,7 +548,9 @@ def run_audit():
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
@@ -744,14 +747,11 @@ def live_connect():
 
     if not host or not username or not vendor:
         return jsonify({"error": "host, username, and vendor are required"}), 400
-    if vendor not in ("asa", "ftd", "cisco", "fortinet", "paloalto"):
-        return jsonify(
-            {
-                "error": f"Live SSH not supported for vendor '{vendor}'. Supported: Cisco, Fortinet, Palo Alto Networks"
-            }
-        ), 400
-    if vendor == "cisco":
-        vendor = "asa"
+    any_cisco = vendor == "cisco"
+    if any_cisco:
+        vendor = "asa"  # corrected to ftd below if the device says so
+    if vendor not in SUPPORTED_VENDORS:
+        return jsonify({"error": f"Live SSH not supported for vendor '{vendor}'."}), 400
 
     # PEM key-based auth (optional)
     pem_key_path = None
@@ -769,8 +769,6 @@ def live_connect():
     label = f"{vendor.upper()}@{host}"
 
     try:
-        from cashel.ssh_connector import connect_and_pull
-
         _settings = get_settings()
         temp_path, _ = connect_and_pull(
             vendor,
@@ -783,7 +781,11 @@ def live_connect():
             host_key_policy=_settings.get("ssh_host_key_policy", "warn"),
             pem_key_path=pem_key_path,
             pem_passphrase=pem_passphrase,
+            enable_password=request.form.get("enable_password", ""),
         )
+        if any_cisco:
+            vendor = resolve_vendor("cisco", read_config_text(temp_path), "") or "asa"
+            label = f"{vendor.upper()}@{host}"
     except Exception as e:
         log_activity(
             ACTION_SSH_CONNECT,
@@ -802,7 +804,9 @@ def live_connect():
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
@@ -943,7 +947,9 @@ def bulk_audit():
                 "iptables",
                 "nftables",
             ):
-                raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+                raw = run_compliance_checks(
+                    vendor, compliance, parse, extra_data, temp_path
+                )
                 findings += [_wrap_compliance(c) for c in raw]
 
             findings = _sort_findings(findings)

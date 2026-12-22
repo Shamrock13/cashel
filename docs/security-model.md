@@ -78,7 +78,7 @@ Live SSH one-time credentials should not be stored. Scheduled SSH credentials ar
 Recommendations:
 
 - Prefer least-privilege read-only device accounts.
-- Use strict SSH host-key policy in production.
+- Keep the default host-key policy, which pins each device on first use, or use strict to allow only keys you added yourself.
 - Set command timeouts.
 - Limit scheduled audit concurrency.
 - Rotate credentials and remove old schedules.

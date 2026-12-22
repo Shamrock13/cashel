@@ -45,6 +45,8 @@ _AUTH_EXEMPT_ENDPOINTS = {
     "auth.setup",
     "auth.setup_post",
     "health",
+    "livez",
+    "scheduler_health",
     "static",
     "audit.demo_sample_report",
 }

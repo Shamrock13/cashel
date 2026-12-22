@@ -10,7 +10,7 @@ This guide summarizes production hardening expectations for self-hosted Cashel d
 - Set and persist `CASHEL_KEY_FILE`.
 - Use persistent storage for SQLite, reports, uploads, and key material.
 - Set `CASHEL_SECURE_COOKIES=true` when served over HTTPS.
-- Keep `WEB_CONCURRENCY=1` unless scheduler leadership is controlled.
+- Set `WEB_CONCURRENCY` to suit the host. Scheduled audits run in their own process.
 
 ## Reverse Proxy
 
@@ -95,13 +95,9 @@ Use allowlists and monitor unexpected destinations.
 
 ## Scheduler Hardening
 
-Until leader election or scheduler locking exists:
-
-- Run a single scheduler process.
-- Avoid multiple Gunicorn workers that each start schedulers.
-- Use explicit SSH timeouts.
-- Limit concurrent scheduled audits.
-- Add retries with backoff instead of tight retry loops.
+- Monitor `/health/scheduler`, which returns `503` when scheduled audits have stopped.
+- Keep the SSH host key policy on **Pin** or **Strict**.
+- See [Scheduler Operations](operations.md#scheduler-operations) for how runs are claimed and recovered.
 
 ## Demo Mode
 

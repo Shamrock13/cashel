@@ -78,6 +78,9 @@ def init_db() -> None:
             notify_slack_webhook    TEXT NOT NULL DEFAULT '',
             notify_teams_webhook    TEXT NOT NULL DEFAULT '',
             notify_email            TEXT NOT NULL DEFAULT '',
+            notify_on_escalation    INTEGER NOT NULL DEFAULT 0,
+            enable_password_enc     TEXT NOT NULL DEFAULT '',
+            last_success            TEXT,
             last_run                TEXT,
             last_status             TEXT,
             last_error              TEXT,
@@ -144,7 +147,28 @@ def init_db() -> None:
             enabled     INTEGER NOT NULL DEFAULT 1,
             created_at  TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS schedule_runs (
+            schedule_id TEXT NOT NULL,
+            due_at      TEXT NOT NULL,             -- UTC slot, e.g. 2026-01-31T02:00Z
+            owner       TEXT NOT NULL,             -- scheduler process that holds the run
+            status      TEXT NOT NULL,             -- see schedule_runs.py
+            attempts    INTEGER NOT NULL DEFAULT 1,
+            started_at  REAL NOT NULL,
+            lease_until REAL NOT NULL,
+            finished_at REAL,
+            PRIMARY KEY (schedule_id, due_at)
+        );
+
+        CREATE TABLE IF NOT EXISTS scheduler_heartbeat (
+            id      INTEGER PRIMARY KEY CHECK (id = 1),
+            beat_at REAL NOT NULL,
+            host    TEXT NOT NULL,
+            pid     INTEGER NOT NULL
+        );
     """)
+    # Web workers and the scheduler start together; only one may add columns.
+    conn.execute("BEGIN IMMEDIATE")
     _ensure_schedule_columns(conn)
     _ensure_audit_columns(conn)
     conn.commit()
@@ -172,6 +196,19 @@ def _ensure_schedule_columns(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE schedules ADD COLUMN notify_on_critical INTEGER NOT NULL DEFAULT 0"
         )
+    if "notify_on_escalation" not in columns:
+        # Existing schedules already alerted on this, so they keep it. It is
+        # opt-in for schedules created from now on.
+        conn.execute(
+            "ALTER TABLE schedules ADD COLUMN notify_on_escalation INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute("UPDATE schedules SET notify_on_escalation = 1")
+    if "enable_password_enc" not in columns:
+        conn.execute(
+            "ALTER TABLE schedules ADD COLUMN enable_password_enc TEXT NOT NULL DEFAULT ''"
+        )
+    if "last_success" not in columns:
+        conn.execute("ALTER TABLE schedules ADD COLUMN last_success TEXT")
 
 
 # ── JSON → SQLite auto-migration ──────────────────────────────────────────────

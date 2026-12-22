@@ -725,6 +725,7 @@
               <div class="ctrl">
                 <input class="input" type="text" id="connUser" name="username" placeholder="Username" autocomplete="off" />
                 <input class="input" type="password" id="connPass" name="password" placeholder="Password" autocomplete="current-password" />
+                <input class="input" type="password" id="connEnablePass" name="enable_password" placeholder="Enable password (optional)" autocomplete="new-password" title="Cisco only. Leave blank to reuse the login password." />
                 <label for="connPemKey" class="file-field empty hidden" id="connPemGroup">
                   <div>
                     <div class="fname">No key selected</div>
@@ -958,6 +959,7 @@
           <span><strong>Read-only demo view</strong> &mdash; Sample schedules are shown below. Creating, editing, and deleting schedules is disabled in demo mode.</span>
         </div>
         {% endif %}
+        <div id="schedulerStatus" style="margin-bottom:12px"></div>
         <div id="schedulesList" class="schedules-list">
         </div>
       </div>
@@ -1028,6 +1030,7 @@
               <div class="ctrl">
                 <input class="input" type="text" id="schedUser" name="username" placeholder="Username" autocomplete="off" required />
                 <input class="input" type="password" id="schedPass" name="password" placeholder="leave blank to keep existing" autocomplete="new-password" />
+                <input class="input" type="password" id="schedEnablePass" name="enable_password" placeholder="Enable password (optional)" autocomplete="new-password" title="Cisco only. Leave blank to reuse the login password, or to keep the saved one when editing." />
               </div>
             </div>
             <div class="field triple">
@@ -1079,6 +1082,11 @@
                   <input type="checkbox" id="schedNotifyFinding" />
                   <span class="mark"></span>
                   Alert on HIGH findings
+                </label>
+                <label class="tgl" id="schedNotifyEscalationToggle">
+                  <input type="checkbox" id="schedNotifyEscalation" />
+                  <span class="mark"></span>
+                  Alert when a known finding gets worse
                 </label>
                 <label class="tgl" id="schedNotifyErrorToggle">
                   <input type="checkbox" id="schedNotifyError" />
@@ -1493,7 +1501,7 @@
                 </div>
                 <div class="ctrl">
                   <select class="select" id="setting-ssh-host-key-policy">
-                    <option value="warn">Warn - log and continue</option>
+                    <option value="warn">Pin - trust first key, refuse changes</option>
                     <option value="strict">Strict - reject unknown</option>
                     <option value="auto_add">Auto-add (lab only)</option>
                   </select>
@@ -3372,7 +3380,11 @@
         ${data.new_findings.map(f => `<div class="diff-line rem">${escHtml(f)}</div>`).join("")}
         </div>
       ` : ""}
-      ${!data.resolved_findings.length && !data.new_findings.length ? `
+      ${(data.escalated_findings || []).length ? `
+        <div class="diff-group"><h4>&#9650; Got Worse (${data.escalated_findings.length})</h4>
+        ${data.escalated_findings.map(f => `<div class="diff-line rem">${escHtml(f)}</div>`).join("")}
+        </div>` : ""}
+      ${!data.resolved_findings.length && !data.new_findings.length && !(data.escalated_findings || []).length ? `
         <div class="finding finding-pass">[PASS] No change in findings between the two audits.</div>
       ` : ""}`;
   }
@@ -3833,7 +3845,25 @@
   // ══════════════════════════════════════════════════════ SCHEDULES ══
   let schedulesData = [];
 
+  async function loadSchedulerStatus() {
+    const el = document.getElementById("schedulerStatus");
+    if (!el) return;
+    try {
+      const res = await fetch("/schedules/status");
+      const s = await res.json();
+      const good = s.last_successful_run_at
+        ? new Date(s.last_successful_run_at + "Z").toLocaleString() : "none yet";
+      el.className = s.scheduler_running ? "text-muted" : "alert alert-error";
+      el.textContent = s.scheduler_running
+        ? `Scheduler running, checked in ${s.heartbeat_age_seconds}s ago. Last successful run: ${good}.`
+        : `Scheduler is not running, so scheduled audits will not start. Last successful run: ${good}.`;
+    } catch (_) {
+      el.textContent = "";
+    }
+  }
+
   async function loadSchedules() {
+    if (!DEMO_MODE) loadSchedulerStatus();
     try {
       const res = await fetch("/schedules");
       schedulesData = await res.json();
@@ -3858,7 +3888,7 @@
       const freq    = escHtml(FREQ_LABELS[s.frequency] || s.frequency);
       const vendor  = VENDOR_LABELS[s.vendor]  || s.vendor;
       const comp    = COMP_LABELS[s.compliance||""] || s.compliance || "—";
-      const lastRun = s.last_run ? new Date(s.last_run).toLocaleString() : "Never";
+      const lastRun = s.last_run ? new Date(s.last_run.replace(/Z?$/, "Z")).toLocaleString() : "Never";
       const lastSt  = s.last_status === "ok"    ? `<span class="activity-ok">OK</span>` :
                       s.last_status === "error"  ? `<span class="activity-fail">Error</span>` : "—";
       const _dow  = escHtml(DOW_LABELS[s.day_of_week] || s.day_of_week);
@@ -3911,6 +3941,7 @@
     document.getElementById("schedPort").value         = s.port || 22;
     document.getElementById("schedUser").value         = s.username || "";
     document.getElementById("schedPass").value         = "";  // never pre-fill password
+    document.getElementById("schedEnablePass").value   = "";
     document.getElementById("schedTag").value          = s.tag || "";
     document.getElementById("schedCompliance").value   = s.compliance || "";
     document.getElementById("schedFrequency").value    = s.frequency || "daily";
@@ -3921,6 +3952,7 @@
     document.getElementById("schedNotifyCritical").checked  = !!s.notify_on_critical;
     document.getElementById("schedNotifyFinding").checked   = !!s.notify_on_finding;
     document.getElementById("schedNotifyError").checked     = !!s.notify_on_error;
+    document.getElementById("schedNotifyEscalation").checked = !!s.notify_on_escalation;
     document.getElementById("schedSlackWebhook").value      = s.notify_slack_webhook || "";
     document.getElementById("schedTeamsWebhook").value      = s.notify_teams_webhook || "";
     document.getElementById("schedNotifyEmail").value       = s.notify_email || "";
@@ -3936,7 +3968,7 @@
   }
 
   function syncScheduleTogglePills() {
-    ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyError"].forEach(id => {
+    ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyEscalation", "schedNotifyError"].forEach(id => {
       const input = document.getElementById(id);
       input?.closest(".tgl")?.classList.toggle("on", !!input.checked);
     });
@@ -3967,7 +3999,7 @@
     toggleScheduleFreqFields(this.value);
   });
 
-  ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyError"].forEach(id => {
+  ["schedEnabled", "schedNotifyCritical", "schedNotifyFinding", "schedNotifyEscalation", "schedNotifyError"].forEach(id => {
     document.getElementById(id)?.addEventListener("change", syncScheduleTogglePills);
   });
   ["schedTargetSlack", "schedTargetTeams", "schedTargetEmail"].forEach(id => {
@@ -4019,12 +4051,15 @@
       notify_on_critical:   document.getElementById("schedNotifyCritical").checked,
       notify_on_finding:    document.getElementById("schedNotifyFinding").checked,
       notify_on_error:      document.getElementById("schedNotifyError").checked,
+      notify_on_escalation: document.getElementById("schedNotifyEscalation").checked,
       notify_slack_webhook: document.getElementById("schedTargetSlack").checked ? document.getElementById("schedSlackWebhook").value.trim() : "",
       notify_teams_webhook: document.getElementById("schedTargetTeams").checked ? document.getElementById("schedTeamsWebhook").value.trim() : "",
       notify_email:         document.getElementById("schedTargetEmail").checked ? document.getElementById("schedNotifyEmail").value.trim() : "",
     };
     const pass = document.getElementById("schedPass").value;
     if (pass) payload.password = pass;
+    const enablePass = document.getElementById("schedEnablePass").value;
+    if (enablePass) payload.enable_password = enablePass;
 
     try {
       const url    = schedId ? "/schedules/" + schedId : "/schedules";

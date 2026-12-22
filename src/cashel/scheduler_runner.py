@@ -1,26 +1,28 @@
-"""Background scheduler for automated SSH audits."""
+"""Runs one scheduled SSH audit. ``scheduler_service`` decides when."""
 
 from __future__ import annotations
 
 import logging
 import os
 
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
-
 logger = logging.getLogger(__name__)
-
-APSCHEDULER_AVAILABLE = True
-
-_scheduler = None
 
 
 # ── Job execution ──────────────────────────────────────────────────────────────
 
 
-def _run_scheduled_audit(schedule_id: str):
-    """Execute one scheduled SSH audit and persist results."""
-    from .schedule_store import get_schedule, get_password, record_run
+def _run_scheduled_audit(schedule_id: str, run=None):
+    """Execute one scheduled SSH audit and persist results.
+
+    *run* is the scheduler's claim on this slot; it is None for "Run now".
+    """
+    from .schedule_store import (
+        get_enable_password,
+        get_password,
+        get_schedule,
+        record_run,
+    )
+    from ._vendor_helpers import read_config_text, resolve_vendor
     from .ssh_connector import connect_and_pull
     from .archive import save_audit
     from .activity_log import log_activity, ACTION_SSH_CONNECT
@@ -29,7 +31,6 @@ def _run_scheduled_audit(schedule_id: str):
         run_compliance_checks,
         _sort_findings,
         _build_summary,
-        _findings_to_strings,
         _wrap_compliance,
     )
     from .notify import send_slack, send_teams, send_email
@@ -41,11 +42,12 @@ def _run_scheduled_audit(schedule_id: str):
         return
 
     vendor = schedule["vendor"]
+    if vendor == "cisco":
+        vendor = "asa"  # corrected to ftd below if the device says so
     host = schedule["host"]
     port = schedule["port"]
     username = schedule["username"]
     password = get_password(schedule_id)
-    tag = schedule.get("tag") or f"{vendor.upper()}@{host}"
     compliance = schedule.get("compliance") or None
     label = f"{vendor.upper()}@{host}"
 
@@ -69,7 +71,12 @@ def _run_scheduled_audit(schedule_id: str):
             timeout=30,
             upload_folder=upload_folder,
             host_key_policy=settings.get("ssh_host_key_policy", "warn"),
+            enable_password=get_enable_password(schedule_id),
+            max_seconds=600,
         )
+        if schedule["vendor"] == "cisco":
+            vendor = resolve_vendor("cisco", read_config_text(temp_path), "") or "asa"
+            label = f"{vendor.upper()}@{host}"
     except Exception as e:
         record_run(schedule_id, "error", str(e))
         log_activity(
@@ -107,6 +114,8 @@ def _run_scheduled_audit(schedule_id: str):
             )
         return
 
+    tag = schedule.get("tag") or label
+
     # ── Audit + compliance ────────────────────────────────────────────────────
     try:
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
@@ -124,7 +133,9 @@ def _run_scheduled_audit(schedule_id: str):
             raise RuntimeError(
                 "Audit incomplete: " + "; ".join(summary["incomplete_reasons"])
             )
-        findings_strings = _findings_to_strings(findings)
+        if run is not None and not run.begin_save():
+            logger.warning("Schedule %s was taken over; not saving twice", schedule_id)
+            return
 
         # Drift baseline: the previous archived audit for this tag+vendor,
         # captured before this run is saved. Drift detection must never
@@ -140,18 +151,19 @@ def _run_scheduled_audit(schedule_id: str):
         audit_id, _ = save_audit(
             label,
             vendor,
-            findings_strings,
+            findings,
             summary,
             config_path=temp_path,
             tag=tag,
         )
-        _dispatch_regression_event(
+        escalated = _dispatch_regression_event(
             previous,
-            findings_strings,
+            findings,
             audit_id=audit_id,
             tag=tag,
             vendor=vendor,
             host=host,
+            alert_on_escalation=bool(schedule.get("notify_on_escalation")),
         )
         log_activity(
             ACTION_SSH_CONNECT,
@@ -182,6 +194,7 @@ def _run_scheduled_audit(schedule_id: str):
         should_notify_findings = (
             schedule.get("notify_on_critical") and summary.get("critical", 0) > 0
         ) or (schedule.get("notify_on_finding") and summary.get("high", 0) > 0)
+        should_notify_findings = should_notify_findings or bool(escalated)
         if should_notify_findings:
             send_slack(
                 schedule.get("notify_slack_webhook", ""),
@@ -242,25 +255,31 @@ def _run_scheduled_audit(schedule_id: str):
 
 
 def _dispatch_regression_event(
-    previous, findings_strings, *, audit_id, tag, vendor, host
-):
+    previous, findings, *, audit_id, tag, vendor, host, alert_on_escalation=False
+) -> list:
     """Fire audit.regression when a scheduled audit finds NEW HIGH+ findings
     versus the previous archived audit for the same tag+vendor.
 
-    Quiet by design: no previous baseline, no new findings, or only
-    medium/low drift => no event. Never raises.
+    With *alert_on_escalation* it also fires when a known finding rises to HIGH
+    or CRITICAL, and returns those escalations. Quiet by design: no previous
+    baseline, no new findings, or only medium/low drift => no event. Never raises.
     """
-    from .gate import finding_severity, split_against_baseline
+    from .audit_engine import _findings_to_strings
+    from .gate import compare_findings, finding_severity
 
     try:
         if not previous:
-            return
-        new, resolved = split_against_baseline(
-            findings_strings, previous.get("findings", [])
-        )
-        severe_new = [f for f in new if finding_severity(f) in ("critical", "high")]
-        if not severe_new:
-            return
+            return []
+        changes = compare_findings(findings, previous.get("findings", []))
+        new = _findings_to_strings(changes["new"])
+        severe_new = [
+            f for f in changes["new"] if finding_severity(f) in ("critical", "high")
+        ]
+        escalated = [c for c in changes["escalated"] if c["to"] in ("critical", "high")]
+        if not alert_on_escalation:
+            escalated = []
+        if not severe_new and not escalated:
+            return []
 
         from . import webhooks
 
@@ -273,90 +292,24 @@ def _dispatch_regression_event(
                 "vendor": vendor,
                 "host": host,
                 "new_count": len(new),
-                "resolved_count": len(resolved),
+                "resolved_count": len(changes["resolved"]),
                 "new_findings": new[:50],
                 "truncated": len(new) > 50,
+                "escalated_count": len(escalated),
+                "escalated_findings": [
+                    {
+                        "finding": _findings_to_strings([c["finding"]])[0],
+                        "from": c["from"],
+                        "to": c["to"],
+                    }
+                    for c in escalated[:50]
+                ],
             },
         )
+        return escalated
     except Exception as exc:  # noqa: BLE001
         logger.warning("audit.regression dispatch failed for tag %s: %s", tag, exc)
-
-
-# ── Trigger factory ────────────────────────────────────────────────────────────
-
-
-def _build_trigger(schedule: dict):
-    freq = schedule.get("frequency", "daily")
-    hour = schedule.get("hour", 2)
-    minute = schedule.get("minute", 0)
-    dow = schedule.get("day_of_week", "mon")
-
-    if freq == "hourly":
-        return CronTrigger(minute=minute)
-    if freq == "weekly":
-        return CronTrigger(day_of_week=dow, hour=hour, minute=minute)
-    return CronTrigger(hour=hour, minute=minute)
-
-
-# ── Lifecycle ──────────────────────────────────────────────────────────────────
-
-
-def start_scheduler():
-    """Start the APScheduler background scheduler and load all enabled jobs."""
-    global _scheduler
-    if not APSCHEDULER_AVAILABLE:
-        return
-    if _scheduler and _scheduler.running:
-        return
-
-    _scheduler = BackgroundScheduler(timezone="UTC")
-
-    from .schedule_store import list_schedules
-
-    for sched in list_schedules(include_password=True):
-        if sched.get("enabled"):
-            try:
-                _scheduler.add_job(
-                    _run_scheduled_audit,
-                    trigger=_build_trigger(sched),
-                    args=[sched["id"]],
-                    id=sched["id"],
-                    replace_existing=True,
-                )
-            except Exception as exc:
-                logger.warning("Could not schedule job %s: %s", sched.get("id"), exc)
-
-    _scheduler.start()
-    logger.info("Cashel scheduler started with %d job(s)", len(_scheduler.get_jobs()))
-
-
-def stop_scheduler():
-    global _scheduler
-    if _scheduler and _scheduler.running:
-        _scheduler.shutdown(wait=False)
-
-
-def reload_job(schedule_id: str, schedule: dict | None = None):
-    """Add, update, or remove a scheduler job for the given schedule ID."""
-    if not APSCHEDULER_AVAILABLE or not _scheduler:
-        return
-    # Always remove first
-    try:
-        _scheduler.remove_job(schedule_id)
-    except Exception:
-        pass
-    # Re-add if enabled
-    if schedule and schedule.get("enabled"):
-        try:
-            _scheduler.add_job(
-                _run_scheduled_audit,
-                trigger=_build_trigger(schedule),
-                args=[schedule_id],
-                id=schedule_id,
-                replace_existing=True,
-            )
-        except Exception as exc:
-            logger.warning("Could not reload job %s: %s", schedule_id, exc)
+        return []
 
 
 def run_now(schedule_id: str):
@@ -365,7 +318,3 @@ def run_now(schedule_id: str):
 
     t = threading.Thread(target=_run_scheduled_audit, args=(schedule_id,), daemon=True)
     t.start()
-
-
-def scheduler_available() -> bool:
-    return APSCHEDULER_AVAILABLE
