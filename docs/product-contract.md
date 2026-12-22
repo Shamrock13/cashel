@@ -35,7 +35,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | CSV export | Implemented | Includes normalized columns where available. |
 | SARIF export | Implemented | Uses stable finding IDs when present; legacy findings remain supported. |
 | NormalizedFinding model | Partial | Model exists and newer checks use it; legacy string findings still appear. |
-| NormalizedRule model | Planned | Needed for scope-aware policy analysis and policy-as-code gates. |
+| NormalizedRule model | Partial | Real address and port ranges for ASA, FTD, Fortinet, and Palo Alto. Other vendors still use their own scope logic. |
 | Stable finding IDs | Partial | Present for many enriched findings; not universal. |
 | Evidence-backed vendor findings | Partial | Strongest in ASA and improving in Fortinet/Palo Alto; not complete everywhere. |
 | Cisco ASA/FTD depth | Partial | Primary near-term platform. ASA has object/object-group expansion and enriched findings; FTD needs continued depth. |

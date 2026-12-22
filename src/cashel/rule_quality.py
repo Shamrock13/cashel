@@ -13,7 +13,6 @@ does not apply.
 
 import hashlib
 import json
-import re
 
 from .models.findings import make_finding
 
@@ -154,10 +153,12 @@ def check_shadow_rules_pa(rules):
     """Detect shadowed rules in a Palo Alto rulebase.
 
     A rule is shadowed if an earlier enabled rule covers a superset of its
-    source, destination, and application/service scope.
+    zones, source, destination, application, and service scope.
     """
+    from .paloalto import normalize_rule
+
     findings = []
-    active = []  # list of (name, src, dst, app, svc)
+    active = []  # list of (name, normalized rule, applications)
 
     for rule in rules:
         name = rule.get("name", "unnamed")
@@ -169,12 +170,18 @@ def check_shadow_rules_pa(rules):
 
         if disabled:
             continue
+        normalized = normalize_rule(rule)
 
-        for e_name, e_src, e_dst, e_app, e_svc in active:
+        for e_name, e_rule, e_app in active:
             if (
-                _covers(e_src, src)
-                and _covers(e_dst, dst)
-                and (_covers(e_app, app) or _covers(e_svc, svc))
+                e_rule.source.covers(normalized.source)
+                and e_rule.destination.covers(normalized.destination)
+                and _covers(e_app, app)
+                and e_rule.service.covers(normalized.service)
+                and _covers(e_rule.source_zones or ("any",), normalized.source_zones)
+                and _covers(
+                    e_rule.destination_zones or ("any",), normalized.destination_zones
+                )
             ):
                 findings.append(
                     _f(
@@ -205,7 +212,7 @@ def check_shadow_rules_pa(rules):
                 )
                 break
 
-        active.append((name, src, dst, app, svc))
+        active.append((name, normalized, app))
 
     return findings
 
@@ -217,10 +224,12 @@ def check_shadow_rules_forti(policies):
     """Detect shadowed policies in a FortiGate policy list.
 
     Disabled policies are skipped.  A policy is shadowed if an earlier active
-    policy covers a superset of its srcaddr, dstaddr, and service scope.
+    policy covers a superset of its interfaces, srcaddr, dstaddr, and service scope.
     """
+    from .fortinet import normalize_policy
+
     findings = []
-    active = []  # list of (name, srcaddr, dstaddr, service, policy)
+    active = []  # list of (name, normalized rule, policy)
 
     for p in policies:
         if p.get("status") == "disable":
@@ -230,9 +239,19 @@ def check_shadow_rules_forti(policies):
         src = p.get("srcaddr", [])
         dst = p.get("dstaddr", [])
         svc = p.get("service", [])
+        rule = normalize_policy(p)
 
-        for e_name, e_src, e_dst, e_svc, e_policy in active:
-            if _covers(e_src, src) and _covers(e_dst, dst) and _covers(e_svc, svc):
+        for e_name, e_rule, e_policy in active:
+            if (
+                e_rule.source.covers(rule.source)
+                and e_rule.destination.covers(rule.destination)
+                and e_rule.service.covers(rule.service)
+                and _covers(e_rule.source_zones or ("any",), rule.source_zones)
+                and _covers(
+                    e_rule.destination_zones or ("any",), rule.destination_zones
+                )
+                and e_policy.get("schedule") in (None, "", "always", p.get("schedule"))
+            ):
                 findings.append(
                     _f(
                         "HIGH",
@@ -266,7 +285,7 @@ def check_shadow_rules_forti(policies):
                 )
                 break
 
-        active.append((name, src, dst, svc, p))
+        active.append((name, rule, p))
 
     return findings
 
@@ -341,36 +360,6 @@ def check_shadow_rules_pfsense(rules):
 
 # ── Cisco ASA / FTD ──────────────────────────────────────────────────────────
 
-_ACL_RE = re.compile(
-    r"access-list\s+(\S+)\s+(?:extended\s+)?(permit|deny)\s+(\S+)\s+(.*)",
-    re.IGNORECASE,
-)
-
-
-def _parse_asa_rule(text):
-    """Extract structured fields from a Cisco ASA/FTD ACL entry.
-
-    Returns a dict with keys: acl, action, proto, src_any, dst_any, raw.
-    Returns None if the line does not match the expected ACL format.
-    """
-    m = _ACL_RE.match(text.strip())
-    if not m:
-        return None
-    acl_name = m.group(1)
-    action = m.group(2).lower()
-    proto = m.group(3).lower()
-    rest = m.group(4).split()
-    src_any = bool(rest) and rest[0].lower() == "any"
-    dst_any = "any" in [t.lower() for t in rest[1:]]
-    return {
-        "acl": acl_name,
-        "action": action,
-        "proto": proto,
-        "src_any": src_any,
-        "dst_any": dst_any,
-        "raw": text.strip(),
-    }
-
 
 def check_shadow_rules_asa(parse, vendor: str = "asa"):
     """Detect rules made unreachable by a broad any-any entry in the same ACL.
@@ -381,24 +370,21 @@ def check_shadow_rules_asa(parse, vendor: str = "asa"):
     """
     findings = []
     acl_rules: dict = {}
-    from .audit_engine import (
-        _asa_acl_entries,
-        _asa_scope_is_any,
-        parse_asa_object_context,
-    )
+    from .audit_engine import _asa_acl_entries
 
-    context = parse_asa_object_context(parse)
-    for parsed in _asa_acl_entries(parse, context):
+    for parsed in _asa_acl_entries(parse):
         acl_rules.setdefault(parsed["acl_name"], []).append(parsed)
 
     for acl_name, rules in acl_rules.items():
         for i, rule in enumerate(rules):
+            scope = rule["rule"]
             if (
-                _asa_scope_is_any(rule["expanded_source"])
-                and _asa_scope_is_any(rule["expanded_destination"])
-                and rule["protocol"] in ("ip", "any")
+                scope.service.all
+                and scope.source.is_any
+                and scope.destination.is_any
+                and not scope.source_zones
+                and not scope.destination_zones
             ):
-                # Every entry after position i in this ACL is unreachable
                 for shadowed in rules[i + 1 :]:
                     findings.append(
                         _f(

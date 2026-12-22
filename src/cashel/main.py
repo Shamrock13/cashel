@@ -8,6 +8,7 @@ from .audit_engine import (
     _build_summary,
     _finding_msg,
     run_compliance_checks,
+    audit_problems,
     run_vendor_audit,
 )
 
@@ -121,6 +122,11 @@ def audit(
 
     s = _build_summary(findings)
     typer.echo("\n--- Audit Summary ---")
+    if s["status"] == "incomplete":
+        typer.echo("AUDIT INCOMPLETE: this config was not read in full, so no score.")
+    else:
+        typer.echo(f"Score:                 {s['score']}/100")
+    typer.echo(f"Critical Severity:     {s['critical']}")
     typer.echo(f"High Severity:         {s['high']}")
     typer.echo(f"Medium Severity:       {s['medium']}")
     if s["pci_high"] or s["pci_medium"]:
@@ -207,6 +213,13 @@ def gate(
 
     findings = _audit(file)
     baseline_findings = _audit(baseline) if baseline else None
+    if baseline_findings is not None and audit_problems(baseline_findings):
+        typer.echo(
+            f"Baseline could not be read in full: {baseline}. "
+            + "; ".join(audit_problems(baseline_findings)),
+            err=True,
+        )
+        raise typer.Exit(2)
 
     try:
         result = evaluate_gate(
@@ -239,7 +252,7 @@ def gate(
             f"Parser fidelity: {fid['maturity']} (enrichment: {fid['enrichment']})"
         )
         typer.echo(
-            f"Score: {result['score']}  "
+            f"Score: {'none (audit incomplete)' if result['score'] is None else result['score']}  "
             f"critical:{c['critical']} high:{c['high']} "
             f"medium:{c['medium']} low:{c['low']} info:{c['info']}"
         )

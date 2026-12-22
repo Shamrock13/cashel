@@ -633,7 +633,7 @@ def audit_gcp_firewall(filepath: str) -> tuple[list[dict], list[dict]]:
             _f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 id=_stable_id("parse_error", error),
                 title="GCP firewall JSON parse error",
                 evidence=error,

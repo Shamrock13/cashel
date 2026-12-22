@@ -119,6 +119,11 @@ def _run_scheduled_audit(schedule_id: str):
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        if summary["status"] == "incomplete":
+            # Archiving a partial read would make it the next drift baseline.
+            raise RuntimeError(
+                "Audit incomplete: " + "; ".join(summary["incomplete_reasons"])
+            )
         findings_strings = _findings_to_strings(findings)
 
         # Drift baseline: the previous archived audit for this tag+vendor,

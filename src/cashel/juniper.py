@@ -1083,7 +1083,7 @@ def audit_juniper(filepath: str) -> tuple[list[dict], list[dict]]:
             _f(
                 "HIGH",
                 "parse",
-                f"[HIGH] Parse error: {error}",
+                f"[ERROR] Parse error: {error}",
                 "",
                 id="CASHEL-JUNIPER-PARSE-001",
                 title="Juniper configuration could not be parsed",

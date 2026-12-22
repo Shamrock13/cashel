@@ -646,7 +646,7 @@ def audit_iptables(filepath: str) -> tuple[list[dict], dict]:
             _iptables_f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 "",
                 id="CASHEL-IPTABLES-PARSE-001",
                 title="iptables ruleset could not be parsed",
@@ -1099,7 +1099,7 @@ def audit_nftables(filepath: str) -> tuple[list[dict], list]:
             _nftables_f(
                 "HIGH",
                 "parse",
-                f"[HIGH] {error}",
+                f"[ERROR] {error}",
                 "",
                 id="CASHEL-NFTABLES-PARSE-001",
                 title="nftables ruleset could not be parsed",
