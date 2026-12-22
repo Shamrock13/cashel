@@ -36,6 +36,7 @@ ENV PYTHONPATH=/app/src
 ENV UPLOAD_FOLDER=/data/uploads
 ENV REPORTS_FOLDER=/data/reports
 ENV CASHEL_KEY_FILE=/data/cashel.key
+ENV SETTINGS_FILE=/data/settings.json
 
 EXPOSE 5000
 

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -755,6 +756,25 @@ class TestWebAuth(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.get_json()
             self.assertTrue(data["ok"])
+        finally:
+            self._teardown(tmp, orig, orig_conn)
+
+    def test_a_lost_settings_file_does_not_open_cashel(self):
+        import cashel.settings as settings
+
+        client, tmp, orig, orig_conn = self._setup()
+        path = os.path.join(tempfile.mkdtemp(), "settings.json")
+        try:
+            us.create_user("owner", "supersecretpass1", "admin")
+            with patch.object(settings, "SETTINGS_FILE", path):
+                self.assertEqual(client.get("/settings").status_code, 302)
+                self.assertEqual(client.get("/api/v1/history").status_code, 401)
+                # Saving other settings must not switch the login off either.
+                settings.save_settings({"smtp_host": "mail.example.com"})
+                self.assertEqual(client.get("/settings").status_code, 302)
+                # An admin can still switch it off on purpose.
+                settings.save_settings({"auth_enabled": False})
+                self.assertEqual(client.get("/settings").status_code, 200)
         finally:
             self._teardown(tmp, orig, orig_conn)
 

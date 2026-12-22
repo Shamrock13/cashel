@@ -25,6 +25,7 @@ Back up together:
 
 - SQLite database
 - `CASHEL_KEY_FILE`
+- `SETTINGS_FILE`
 - Reports/evidence bundles if they are compliance records
 
 See [Persistent Volumes](deployment.md#persistent-volumes) for the commands. A plain `cp` of a running database can miss recent changes.
