@@ -23,9 +23,24 @@ _FORTIOS_RE = re.compile(r"^\s*config (?:system|firewall)\b", re.MULTILINE)
 
 
 def _is_aws_group(item) -> bool:
-    return isinstance(item, dict) and bool(
-        {"GroupId", "GroupName", "IpPermissions"} & item.keys()
+    # AWS always lists IpPermissions, even for a group with no inbound rules.
+    return isinstance(item, dict) and "IpPermissions" in item
+
+
+def _is_gcp_rule(item) -> bool:
+    """Whether the GCP checks can read this rule. Anything else they skip."""
+    if not isinstance(item, dict) or item.get("direction") not in {"INGRESS", "EGRESS"}:
+        return False
+    return any(
+        isinstance(item.get(key), list) and item[key] for key in ("allowed", "denied")
     )
+
+
+_CLOUD_ENTRIES = {
+    "aws": (_is_aws_group, "AWS security groups"),
+    "azure": (has_azure_rules, "Azure network security groups"),
+    "gcp": (_is_gcp_rule, "GCP firewall rules"),
+}
 
 
 def _open_braces(text: str) -> int:
@@ -36,13 +51,15 @@ def _open_braces(text: str) -> int:
 
 def read_problems(vendor: str, text: str, parsed) -> list[str]:
     """Reasons the file is not a complete export for this vendor."""
-    if vendor in {"aws", "azure", "gcp"}:
+    if vendor in _CLOUD_ENTRIES:
         if not parsed:
             return ["the file contains no firewall rules or groups"]
-        if vendor == "aws" and not any(_is_aws_group(item) for item in parsed):
-            return ["no AWS security groups were found in this file"]
-        if vendor == "azure" and not any(has_azure_rules(item) for item in parsed):
-            return ["no Azure network security groups were found in this file"]
+        is_entry, label = _CLOUD_ENTRIES[vendor]
+        unread = sum(not is_entry(item) for item in parsed)
+        if unread == len(parsed):
+            return [f"no {label} were found in this file"]
+        if unread:
+            return [f"{unread} of {len(parsed)} entries could not be read as {label}"]
         return []
     if vendor == "pfsense":
         if re.search(r"<filter[\s/>]", text):

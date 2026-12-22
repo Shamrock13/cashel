@@ -554,6 +554,8 @@ WRONG_FILES = [
     ("aws", "azure_nsg.json"),
     ("azure", "gcp_vpc_firewall.json"),
     ("azure", "aws_security_groups.json"),
+    ("gcp", "aws_security_groups.json"),
+    ("gcp", "azure_nsg.json"),
 ]
 
 
@@ -567,6 +569,48 @@ def test_another_vendors_file_is_incomplete(audit, vendor, name):
     text = (examples / name).read_text(encoding="utf-8")
     summary = _build_summary(audit(vendor, text))
     assert (summary["status"], summary["score"]) == ("incomplete", None)
+
+
+GCP_RULE = {
+    "name": "web",
+    "direction": "INGRESS",
+    "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}],
+    "sourceRanges": ["10.0.0.0/8"],
+}
+AWS_GROUP = {"GroupId": "sg-1", "GroupName": "web", "IpPermissions": []}
+AZURE_NSG = {"name": "nsg", "securityRules": []}
+
+
+@pytest.mark.parametrize(
+    "vendor, entries, complete",
+    [
+        ("gcp", [GCP_RULE], True),
+        (
+            "gcp",
+            [{**GCP_RULE, "allowed": None, "denied": [{"IPProtocol": "all"}]}],
+            True,
+        ),
+        ("gcp", [{**GCP_RULE, "direction": None}], False),
+        ("gcp", [{**GCP_RULE, "allowed": []}], False),
+        ("gcp", [AWS_GROUP], False),
+        ("gcp", [AZURE_NSG], False),
+        ("gcp", [GCP_RULE, AWS_GROUP], False),
+        ("aws", [AWS_GROUP], True),
+        ("aws", [{"GroupId": "sg-1", "GroupName": "web"}], False),
+        ("aws", [AWS_GROUP, GCP_RULE], False),
+        ("azure", [AZURE_NSG, AWS_GROUP], False),
+    ],
+)
+def test_cloud_entries_that_are_skipped_make_the_audit_incomplete(
+    audit, vendor, entries, complete
+):
+    import json
+
+    from cashel.audit_engine import _build_summary
+
+    summary = _build_summary(audit(vendor, json.dumps(entries)))
+    assert (summary["status"] == "complete") is complete
+    assert (summary["score"] is not None) is complete
 
 
 @pytest.mark.parametrize("framework", [None, "cis", "pci", "nist", "stig"])
