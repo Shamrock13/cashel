@@ -25,7 +25,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | Single-file audit | Implemented | Deterministic parser-backed audit of one uploaded config. |
 | Bulk audit | Implemented | Multiple uploaded configs audited independently; needs stronger bounds for large deployments. |
 | Live SSH audit | Implemented | Pulls running configs from supported platforms; one-time credentials are not stored. |
-| Scheduled SSH audit | Partial | Recurring audits exist with encrypted saved credentials; needs concurrency, timeout, and scheduler leadership hardening. |
+| Scheduled SSH audit | Implemented | One scheduler process with claimed runs, limited concurrency, read timeouts, and encrypted saved credentials. |
 | Audit history | Implemented | Stores audit summaries, findings, tags, activity, and report references. |
 | Activity/auth logging | Implemented | Records operational events; retention policy is deployment responsibility today. |
 | Modern audit PDFs | Implemented | HTML/CSS templates rendered through Playwright/Chromium. |
@@ -49,7 +49,7 @@ Finding guidance: [Finding model](finding-model.md). Vendor coverage: [Vendor en
 | SAML SSO | Planned | Future roadmap after OIDC. |
 | Policy-as-code / CI gates | Implemented (v1) | `cashel gate` fails CI on a severity threshold or score floor with exit codes and a provenance-stamped JSON document. Richer intent rules depend on normalized findings/rules. |
 | Audit provenance | Implemented | Every archived audit and gate verdict records config SHA256, size, and engine version; surfaced in JSON and SARIF exports. |
-| Drift detection | Implemented (v1) | Scheduled audits compare against the previous archived audit for the same tag/vendor and fire an `audit.regression` webhook only when NEW HIGH+ findings appear. CLI equivalent: `cashel gate --baseline`. |
+| Drift detection | Implemented (v1) | Scheduled audits compare against the previous archived audit for the same tag/vendor and fire an `audit.regression` webhook when NEW HIGH+ findings appear. Schedules can also alert when a known finding rises to HIGH or CRITICAL. CLI equivalent: `cashel gate --baseline`. |
 | MSP-grade reporting | Planned | Needs better tenant/client presentation, retention controls, and evidence review workflows. |
 
 ## Vendor Maturity

@@ -72,6 +72,7 @@ def _rule_metadata(rule):
     return {
         "rule_description": rule.get("descr", ""),
         "interface": rule.get("interface", ""),
+        "policy_scope": rule.get("interface", ""),
         "type": rule.get("type", ""),
         "action": rule.get("type", ""),
         "protocol": rule.get("protocol", ""),

@@ -119,7 +119,7 @@ def _ftd_acl_finding(
 # Anchored to statements and header lines. The whole config is searched, so a bare
 # substring match would turn an ASA with an object named "SNORT-SENSOR" into an FTD.
 _FTD_MARKER_RE = re.compile(
-    r"^[ \t]*(?:access-control-policy|firepower-module|intrusion-policy|snort)\b"
+    r"^[ \t]*(?:access-control-policy|firepower-module|intrusion-policy|snort|NGFW[ \t]+Version)\b"
     r"|^[ \t]*(?:[!:#].*|cisco[ \t]+)?firepower threat defense",
     re.IGNORECASE | re.MULTILINE,
 )

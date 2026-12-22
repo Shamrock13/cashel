@@ -56,13 +56,35 @@ For sensitive customer/MSP environments, shorter report retention plus external 
 
 ## Scheduler Operations
 
-Until scheduler leader election/locking exists:
+Scheduled audits run in one process of their own, started by Gunicorn's master. The number of web workers does not matter.
 
-- Run a single scheduler process.
-- Keep `WEB_CONCURRENCY=1` unless you are certain only one worker runs the scheduler.
-- Set device command timeouts.
-- Use bounded retries and backoff.
-- Monitor repeated authentication failures.
+- The process re-reads schedules every few seconds, so edits, pauses and deletes need no restart.
+- Each due run is claimed in SQLite first. If two copies of Cashel share a database during a deployment, the run still happens once.
+- A run that is up to 5 minutes late (for example after a restart) still starts. Later than that, it waits for its next slot.
+- If the scheduler dies during an SSH pull, the run is repeated once. If it dies while saving, the schedule shows an error instead, to avoid duplicate records and alerts.
+- At most 3 scheduled audits run at the same time.
+
+To run the scheduler as a separate container or service, set `CASHEL_SKIP_SCHEDULER=1` on the web service and run `python -m cashel.scheduler_service` with the same environment and data volume.
+
+### Health endpoints
+
+| Endpoint | Use | Meaning |
+|---|---|---|
+| `/livez` | Container liveness probe | `200` while the web server answers |
+| `/health/scheduler` | Monitoring and alerts | `503` when the scheduler has not checked in for 60 seconds |
+| `/health` | Summary | `scheduler_running` shows the real state |
+
+Point an uptime monitor at `/health/scheduler`. Scheduled audits can stop while the web page still works. Signed-in users see the last check-in and the last successful run on the Schedules page.
+
+## SSH Host Keys
+
+By default Cashel saves the first host key each device shows, in `known_hosts` beside `CASHEL_KEY_FILE`, and refuses the device if the key changes later. No password is sent in that case. After replacing a device, remove its old key:
+
+```bash
+ssh-keygen -f /data/known_hosts -R 10.0.0.1
+```
+
+For a device on another port, use `'[10.0.0.1]:2222'`.
 
 ## Incident Response
 

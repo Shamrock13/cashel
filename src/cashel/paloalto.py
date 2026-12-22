@@ -108,6 +108,13 @@ def _rule_context(rule):
     return _RULE_CONTEXT.get(rule, {})
 
 
+def rule_container(rule):
+    """The vsys or device group a rule is evaluated in."""
+    scope = _rule_context(rule).get("policy_scope", "")
+    parts = [p for p in scope.split("/") if p not in {"pre-rulebase", "post-rulebase"}]
+    return "/".join(parts)
+
+
 def _rule_scope(rule):
     context = _rule_context(rule)
     raw_src = _members(rule, ".//source/member")
@@ -145,6 +152,7 @@ def _rule_metadata(rule):
     profile = rule.find(".//profile-setting")
     return {
         "rule_name": _rule_name(rule),
+        "policy_scope": _rule_context(rule).get("policy_scope", ""),
         "source_zones": _members(rule, ".//from/member"),
         "destination_zones": _members(rule, ".//to/member"),
         "source_addresses": _members(rule, ".//source/member"),
@@ -372,10 +380,31 @@ def parse_paloalto_config(filepath):
     # The rules themselves stay out of the shared context: a value that referred
     # back to its own key would never be freed.
     context = {key: value for key, value in config.items() if key != "rules"}
+    scopes = _rule_scopes(root)
     for rule in config["rules"]:
-        _RULE_CONTEXT[rule] = context
+        _RULE_CONTEXT[rule] = {**context, "policy_scope": scopes.get(rule, "")}
     config["problems"] = _read_problems(root)
     return config, None
+
+
+def _rule_scopes(root):
+    """Map each rule to its vsys or device group, and pre or post rulebase."""
+    scopes = {}
+
+    def walk(node, path):
+        for child in node:
+            here = path
+            if node.tag in {"vsys", "device-group"} and child.tag == "entry":
+                here = [*path, child.get("name", "")]
+            elif child.tag in {"pre-rulebase", "post-rulebase"}:
+                here = [*path, child.tag]
+            if node.tag == "rules" and child.tag == "entry":
+                scopes[child] = "/".join(path)
+            else:
+                walk(child, here)
+
+    walk(root, [])
+    return scopes
 
 
 def _read_problems(root):
@@ -639,6 +668,7 @@ def check_redundant_rules_pa(rules):
         action = rule.findtext(".//action")
 
         sig = (
+            rule_container(rule),
             src,
             dst,
             app,

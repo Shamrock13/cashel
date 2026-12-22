@@ -34,7 +34,7 @@ Implemented today:
 - `cashel gate` CI policy gate: severity thresholds, score floors, baseline regression gating, provenance-stamped JSON output
 - Audit provenance (config SHA256 + engine version) on archived audits and in JSON/SARIF exports
 - Machine-readable parser fidelity registry (`GET /api/v1/vendors`)
-- Drift detection: scheduled audits emit an `audit.regression` webhook on new HIGH+ findings
+- Drift detection: scheduled audits emit an `audit.regression` webhook on new HIGH+ findings, and optionally when a known finding gets worse
 
 Partially implemented:
 
@@ -83,7 +83,6 @@ Full list of current checks: [docs/checks.md](docs/checks.md)
 - Compliance mappings are still partial and should be treated as evidence-oriented checks rather than certification readiness.
 - SSO/OIDC is documented as the target model but is not implemented yet.
 - SQLite is appropriate for lightweight self-hosted deployments, but it is not a horizontally scalable database.
-- Multi-worker deployments can duplicate scheduler execution unless external locking or a single scheduler process is used.
 - PDF generation can be CPU and memory intensive because it starts Chromium.
 - Bulk audits run in request/response paths today and should be bounded for large deployments.
 - Uploaded configs, generated reports, evidence bundles, and scheduled SSH credentials are sensitive and must be protected like production network documentation.
@@ -194,9 +193,8 @@ Operational considerations:
 - PDF generation is CPU/memory heavy because it uses Chromium.
 - Bulk audits should be bounded by upload count, file size, and request timeout.
 - Scope-aware shadow analysis can become expensive without caching/memoization.
-- Scheduled SSH audits need concurrency limits, timeouts, retries, and backoff.
 - SQLite has write-concurrency limits.
-- Multi-worker deployments should run one scheduler or use leader election/locking.
+- Scheduled audits run in one separate process, whatever the web worker count.
 - Reports and evidence bundles should have a retention policy.
 
 Recommended starting points:
@@ -206,8 +204,8 @@ Recommended starting points:
 | Max upload size | 25 MB per file unless you have tested larger policies |
 | Audit timeout | 60-120 seconds per request |
 | PDF timeout | `CASHEL_PDF_TIMEOUT_MS=30000` to `60000` |
-| Scheduled audit concurrency | 1-3 concurrent SSH audits |
-| Worker count | 1 for small hosts; scale only after scheduler behavior is controlled |
+| Scheduled audit concurrency | Fixed at 3 concurrent SSH audits |
+| Worker count | 1 for small hosts, 2 or more otherwise |
 | Report retention | 30-90 days, shorter for highly sensitive environments |
 | Storage | Persistent volume for DB, reports, uploads, and keys |
 | Backups | SQLite plus `CASHEL_KEY_FILE` together |

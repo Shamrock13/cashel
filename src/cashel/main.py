@@ -178,6 +178,11 @@ def gate(
         "-b",
         help="Approved baseline config; the severity gate then applies only to NEW findings",
     ),
+    fail_on_escalation: bool = typer.Option(
+        False,
+        "--fail-on-escalation",
+        help="With --baseline, also fail when a known finding rises to the --fail-on severity",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit machine-readable gate result to stdout"
     ),
@@ -227,6 +232,7 @@ def gate(
             fail_on=fail_on,
             min_score=min_score,
             baseline_findings=baseline_findings,
+            fail_on_escalation=fail_on_escalation,
         )
     except ValueError as exc:
         typer.echo(str(exc), err=True)
@@ -260,8 +266,14 @@ def gate(
             b = result["baseline"]
             typer.echo(
                 f"Baseline: {baseline} — "
-                f"{b['new_count']} new, {b['resolved_count']} resolved"
+                f"{b['new_count']} new, {b['resolved_count']} resolved, "
+                f"{b['escalated_count']} worse"
             )
+            for change in b["escalated_findings"]:
+                typer.echo(
+                    f"WORSE [{change['from']} to {change['to']}] "
+                    f"{_finding_msg(change['finding'])}"
+                )
         for v in result["violations"]:
             typer.echo(f"VIOLATION [{v['rule']}] {v['message']}")
         typer.echo("GATE: PASS" if result["passed"] else "GATE: FAIL")

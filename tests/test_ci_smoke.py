@@ -287,6 +287,7 @@ def test_scheduled_compliance_runs_without_legacy_access_state(tmp_path, monkeyp
         },
     )
     monkeypatch.setattr(schedule_mod, "get_password", lambda _id: "secret")
+    monkeypatch.setattr(schedule_mod, "get_enable_password", lambda _id: "")
     monkeypatch.setattr(
         schedule_mod,
         "record_run",
@@ -317,7 +318,9 @@ def test_scheduled_compliance_runs_without_legacy_access_state(tmp_path, monkeyp
     scheduler_mod._run_scheduled_audit("sched-1")
 
     assert recorded_runs == [("sched-1", "ok", None)]
-    assert any("PCI" in finding for finding in saved_findings)
+    assert any("PCI" in finding["message"] for finding in saved_findings)
+    # Evidence is kept, so manual and scheduled audits compare like for like.
+    assert any(finding.get("evidence") for finding in saved_findings)
 
 
 def test_remediation_pdf_generation_smoke(ci_client):

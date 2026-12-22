@@ -168,7 +168,9 @@ def api_audit():
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
-            raw = run_compliance_checks(vendor, compliance, parse, extra_data)
+            raw = run_compliance_checks(
+                vendor, compliance, parse, extra_data, temp_path
+            )
             findings += [_wrap_compliance(c) for c in raw]
 
         findings = _sort_findings(findings)
@@ -178,7 +180,7 @@ def api_audit():
             archive_id, _ = save_audit(
                 upload.filename,
                 vendor,
-                _findings_to_strings(findings),
+                findings,
                 summary,
                 config_path=temp_path,
                 tag=tag,

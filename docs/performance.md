@@ -52,21 +52,10 @@ Mitigations:
 
 ## Scheduler
 
-Scheduled SSH audits need explicit concurrency controls.
-
-Risks:
-
-- Long-running SSH commands block schedules.
-- Device outages can create retry storms.
-- Multi-worker deployments can duplicate scheduler runs.
-
-Mitigations:
-
-- Set SSH timeouts.
-- Limit scheduled audit concurrency.
-- Use retries with backoff.
-- Run one scheduler process.
-- Add leader election or locking before multi-worker scheduler deployments.
+- At most 3 scheduled audits run at once. Others wait for a free slot.
+- A device that sends nothing for 30 seconds, or takes more than 10 minutes in total, ends that audit with an error.
+- A failed pull is not retried until the next scheduled time.
+- Web workers never run schedules, so adding workers does not add runs.
 
 ## Recommended Starting Values
 

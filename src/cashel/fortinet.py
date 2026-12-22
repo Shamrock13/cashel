@@ -158,6 +158,7 @@ def _policy_metadata(p):
     return {
         "policy_id": _policy_id(p),
         "policy_name": _policy_name(p),
+        "vdom": p.get("vdom", ""),
         "raw_srcaddr": p.get("srcaddr", []),
         "raw_dstaddr": p.get("dstaddr", []),
         "raw_service": p.get("service", []),
@@ -479,7 +480,17 @@ _SECTIONS = {
     "firewall service group": "service_group",
     "system interface": "interface",
     "system admin": "admin",
+    "vdom": "vdom",
 }
+
+_OBJECT_KINDS = (
+    "address",
+    "addrgrp",
+    "service",
+    "service_group",
+    "interface",
+    "admin",
+)
 
 _LIST_FIELDS = {
     "srcintf",
@@ -521,17 +532,9 @@ def parse_fortinet_config(filepath):
         return None, f"Failed to read FortiGate config: {e}"
 
     policies = []
-    named = {
-        kind: {}
-        for kind in (
-            "address",
-            "addrgrp",
-            "service",
-            "service_group",
-            "interface",
-            "admin",
-        )
-    }
+    # Objects belong to a VDOM, and two VDOMs can reuse a name.
+    vdoms = {}
+    vdom = ""
     problems = []
     unreadable = 0
     saw_policy_section = False
@@ -546,7 +549,7 @@ def parse_fortinet_config(filepath):
         if line.startswith("config "):
             section = _SECTIONS.get(line[7:].strip())
             inside_entry = bool(stack) and stack[-1][1] is not None
-            if inside_entry and stack[-1][0] is not None:
+            if inside_entry and stack[-1][0] not in {None, "vdom"}:
                 section = None
             stack.append([section, None])
             saw_policy_section = saw_policy_section or section == "policy"
@@ -555,19 +558,23 @@ def parse_fortinet_config(filepath):
             if stack:
                 section, current = stack.pop()
                 if section and current is not None:
-                    _store_entry(section, current, policies, named)
+                    _store_entry(section, current, policies, vdoms, vdom)
+                if section == "vdom":
+                    vdom = ""
             continue
         if not stack or stack[-1][0] is None:
             continue
         section, current = stack[-1]
         if line == "next":
             if current is not None:
-                _store_entry(section, current, policies, named)
+                _store_entry(section, current, policies, vdoms, vdom)
                 stack[-1][1] = None
             continue
         try:
             if line.startswith("edit "):
                 stack[-1][1] = _new_entry(section, _set_value(line, "edit "))
+                if section == "vdom":
+                    vdom = stack[-1][1]["name"]
             elif current is not None and line.startswith(("set ", "append ")):
                 verb, key, *_ = line.split(None, 2)
                 values = _set_values(line, f"{verb} {key}")
@@ -594,6 +601,7 @@ def parse_fortinet_config(filepath):
         problems.append(f"{unreadable} line(s) could not be read")
 
     for policy in policies:
+        named = vdoms[policy["vdom"]]
         policy["_address_objects"] = named["address"]
         policy["_address_groups"] = named["addrgrp"]
         policy["_service_objects"] = named["service"]
@@ -601,14 +609,18 @@ def parse_fortinet_config(filepath):
 
     return {
         "policies": policies,
-        "interfaces": list(named["interface"].values()),
-        "admins": list(named["admin"].values()),
+        "interfaces": [i for v in vdoms.values() for i in v["interface"].values()],
+        "admins": [a for v in vdoms.values() for a in v["admin"].values()],
         "problems": problems,
     }, None
 
 
-def _store_entry(section, entry, policies, named):
+def _store_entry(section, entry, policies, vdoms, vdom):
+    if section == "vdom":
+        return
+    named = vdoms.setdefault(vdom, {kind: {} for kind in _OBJECT_KINDS})
     if section == "policy":
+        entry["vdom"] = vdom
         policies.append(entry)
     else:
         named[section][entry["name"]] = entry
@@ -751,6 +763,7 @@ def check_redundant_rules_forti(policies):
             continue
         name = _policy_name(p)
         sig = (
+            p.get("vdom", ""),
             tuple(sorted(p.get("srcintf", []))),
             tuple(sorted(p.get("dstintf", []))),
             tuple(sorted(_expanded_srcaddr(p))),

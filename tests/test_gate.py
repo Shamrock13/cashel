@@ -226,7 +226,11 @@ def test_gate_cli_json_output_is_machine_readable():
     assert doc["provenance"]["config_sha256"]
     assert doc["fidelity"]["vendor"] == "asa"
     assert doc["fidelity"]["maturity"] == "mature"
-    assert doc["policy"] == {"fail_on": "high", "min_score": None}
+    assert doc["policy"] == {
+        "fail_on": "high",
+        "min_score": None,
+        "fail_on_escalation": False,
+    }
     assert isinstance(doc["findings"], list) and doc["findings"]
 
 

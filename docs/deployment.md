@@ -48,6 +48,8 @@ Set `CASHEL_PDF_PAGE_FORMAT` to override the default `Letter` page size, or
 |---|---|---|---|
 | `CASHEL_SECRET` | **Yes** | — | Flask `SECRET_KEY`. Generate with `openssl rand -hex 32`. Sessions survive restarts only when this is set. |
 | `CASHEL_KEY_FILE` | **Yes** | `~/.config/cashel/cashel.key` | Path to the Fernet encryption key used to encrypt stored SSH passwords and API keys. Must persist across restarts. |
+| `CASHEL_KNOWN_HOSTS` | No | `known_hosts` beside `CASHEL_KEY_FILE` | Pinned SSH host keys of audited devices. Must persist across restarts. |
+| `CASHEL_SKIP_SCHEDULER` | No | unset | Set to `1` only when you run `python -m cashel.scheduler_service` yourself. |
 | `CASHEL_DB` | No | `/data/cashel.db` | SQLite database path. |
 | `UPLOAD_FOLDER` | No | `/tmp/cashel_uploads` | Temporary uploaded config storage. Use `/data/uploads` in Docker/Render so the path is writable. |
 | `REPORTS_FOLDER` | No | `/tmp/cashel_reports` | Generated report storage. Use `/data/reports` in Docker/Render. |
@@ -328,7 +330,9 @@ No manual database migrations are required. The schema uses `CREATE TABLE IF NOT
 }
 ```
 
-Use this endpoint for container health checks, load balancer probes, and uptime monitoring.
+`scheduler_running` is false when the scheduler has not checked in for 60 seconds.
+
+Use `/livez` for container and load balancer probes. Use `/health/scheduler` for uptime monitoring: it returns `503` when scheduled audits have stopped, even while the web page still works. Both are public.
 
 ---
 

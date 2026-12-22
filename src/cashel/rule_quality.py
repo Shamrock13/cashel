@@ -155,10 +155,10 @@ def check_shadow_rules_pa(rules):
     A rule is shadowed if an earlier enabled rule covers a superset of its
     zones, source, destination, application, and service scope.
     """
-    from .paloalto import normalize_rule
+    from .paloalto import _rule_context, normalize_rule, rule_container
 
     findings = []
-    active = []  # list of (name, normalized rule, applications)
+    containers: dict = {}  # vsys -> list of (name, normalized rule, applications)
 
     for rule in rules:
         name = rule.get("name", "unnamed")
@@ -171,6 +171,7 @@ def check_shadow_rules_pa(rules):
         if disabled:
             continue
         normalized = normalize_rule(rule)
+        active = containers.setdefault(rule_container(rule), [])
 
         for e_name, e_rule, e_app in active:
             if (
@@ -203,6 +204,7 @@ def check_shadow_rules_pa(rules):
                         metadata=_shadow_metadata(
                             name,
                             e_name,
+                            policy_scope=_rule_context(rule).get("policy_scope", ""),
                             source=src,
                             destination=dst,
                             application=app,
@@ -229,7 +231,7 @@ def check_shadow_rules_forti(policies):
     from .fortinet import normalize_policy
 
     findings = []
-    active = []  # list of (name, normalized rule, policy)
+    vdoms: dict = {}  # VDOM -> list of (name, normalized rule, policy)
 
     for p in policies:
         if p.get("status") == "disable":
@@ -240,6 +242,7 @@ def check_shadow_rules_forti(policies):
         dst = p.get("dstaddr", [])
         svc = p.get("service", [])
         rule = normalize_policy(p)
+        active = vdoms.setdefault(p.get("vdom", ""), [])
 
         for e_name, e_rule, e_policy in active:
             if (
@@ -274,6 +277,7 @@ def check_shadow_rules_forti(policies):
                             **_shadow_metadata(
                                 name,
                                 e_name,
+                                vdom=p.get("vdom", ""),
                                 source=src,
                                 destination=dst,
                                 service=svc,
