@@ -388,6 +388,23 @@ def test_strict_refuses_unknown_and_accepts_pinned(tmp_path):
     pull(device, "asa", tmp_path, host_key_policy="strict")
 
 
+def test_saved_auto_add_setting_now_pins(tmp_path, monkeypatch):
+    from cashel import settings
+
+    path = tmp_path / "settings.json"
+    path.write_text('{"ssh_host_key_policy": "auto_add"}')
+    monkeypatch.setattr(settings, "SETTINGS_FILE", str(path))
+    assert settings.get_settings()["ssh_host_key_policy"] == "warn"
+
+    device = Device("fw# ", {"show running-config": ACL})
+    pull(device, "asa", tmp_path, host_key_policy="auto_add")
+    device.passwords.clear()
+    device.key = paramiko.ECDSAKey.generate()
+    with pytest.raises(paramiko.SSHException, match="has changed"):
+        pull(device, "asa", tmp_path, host_key_policy="auto_add")
+    assert device.passwords == []
+
+
 def test_every_vendor_in_the_schedule_form_is_supported():
     from cashel.schedule_store import VALID_VENDORS
 

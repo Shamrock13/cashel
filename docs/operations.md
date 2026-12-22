@@ -89,6 +89,8 @@ ssh-keygen -f /data/known_hosts -R 10.0.0.1
 
 For a device on another port, use `'[10.0.0.1]:2222'`.
 
+The old **Auto-add (lab only)** setting, which accepted any key, is gone. Installs that used it now use the default. If you rebuild a lab device, remove its old key as shown above.
+
 ## Incident Response
 
 If secrets may be exposed:
