@@ -70,20 +70,23 @@ class Device:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            transport = paramiko.Transport(conn)
-            transport.add_server_key(self.key)
-            server = _Server(self)
+            threading.Thread(target=self._talk, args=(conn,), daemon=True).start()
+
+    def _talk(self, conn):
+        transport = paramiko.Transport(conn)
+        self.sessions.append(transport)  # kept, or the session closes with it
+        transport.add_server_key(self.key)
+        server = _Server(self)
+        try:
+            transport.start_server(server=server)
+        except (paramiko.SSHException, EOFError):
+            return  # the client refused our host key
+        channel = transport.accept(5)
+        if channel and server.shell.wait(1):
             try:
-                transport.start_server(server=server)
-            except (paramiko.SSHException, EOFError):
-                continue
-            channel = transport.accept(5)
-            self.sessions.append(transport)
-            if channel and server.shell.wait(1):
-                try:
-                    self._session(channel)
-                except OSError:
-                    pass
+                self._session(channel)
+            except OSError:
+                pass
 
     def readline(self, channel):
         line = b""
@@ -277,31 +280,22 @@ def test_failed_host_command_is_an_error(tmp_path):
 # ── Host keys ─────────────────────────────────────────────────────────────────
 
 
-def _move_to(device, port):
-    """Make a device answer on the address another one used."""
-    device.sock.close()
-    device.sock = socket.create_server(("127.0.0.1", port))
-    device.port = port
-    threading.Thread(target=device._serve, daemon=True).start()
-
-
 @pytest.mark.parametrize("new_key", [paramiko.ECDSAKey, paramiko.RSAKey])
 def test_changed_host_key_is_refused_before_the_password(tmp_path, new_key):
-    first = Device("fw# ", {"show running-config": ACL})
-    pull(first, "asa", tmp_path)
-    pull(first, "asa", tmp_path)  # the pinned key is accepted again
+    device = Device("fw# ", {"show running-config": ACL})
+    pull(device, "asa", tmp_path)
+    pull(device, "asa", tmp_path)  # the pinned key is accepted again
     pinned = (tmp_path / "known_hosts").read_text()
     assert len(pinned.splitlines()) == 1
     assert (tmp_path / "known_hosts").stat().st_mode & 0o777 == 0o600
 
-    key = new_key.generate(2048) if new_key is paramiko.RSAKey else new_key.generate()
-    impostor = Device("fw# ", {"show running-config": ACL}, key=key)
-    first.sock.close()
-    time.sleep(0.1)
-    _move_to(impostor, first.port)
+    device.passwords.clear()
+    device.key = (
+        new_key.generate(2048) if new_key is paramiko.RSAKey else new_key.generate()
+    )
     with pytest.raises(paramiko.SSHException, match="has changed"):
-        pull(impostor, "asa", tmp_path)
-    assert impostor.passwords == []
+        pull(device, "asa", tmp_path)
+    assert device.passwords == []
     assert (tmp_path / "known_hosts").read_text() == pinned
 
 
