@@ -83,13 +83,11 @@ def _make_client(
     """Create and connect a Paramiko SSH client.
 
     *host_key_policy* controls how unknown host keys are handled:
-      ``"strict"``   — RejectPolicy: refuse connections to hosts not in
-                       known_hosts.  Most secure; requires the key in
-                       ~/.ssh/known_hosts, the system file, or Cashel's own.
-      ``"warn"``     — pin on first use (default): save the first key a host
-                       shows, log it, and refuse the host if the key changes.
-      ``"auto_add"`` — AutoAddPolicy: silently accept any host key.  Insecure
-                       (MITM-vulnerable); available only for isolated lab use.
+      ``"strict"`` — RejectPolicy: refuse connections to hosts not in
+                     known_hosts.  Most secure; requires the key in
+                     ~/.ssh/known_hosts, the system file, or Cashel's own.
+      ``"warn"``   — pin on first use (default): save the first key a host
+                     shows, log it, and refuse the host if the key changes.
 
     *pem_key_path* — path to a PEM private key file (RSA, ECDSA, or Ed25519).
       When provided, key-based authentication is used instead of a password.
@@ -104,8 +102,6 @@ def _make_client(
             pass
     if host_key_policy == "strict":
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
-    elif host_key_policy == "auto_add":
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     else:
         client.set_missing_host_key_policy(_pin_policy())
 
