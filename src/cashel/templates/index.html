@@ -2145,14 +2145,15 @@
     } catch (_) {}
     const stripped = text.trim();
     if (stripped.startsWith("<")) {
-      if (/<pfsense[\s>]/i.test(stripped) || (/<filter[\s>]/i.test(stripped) && /<rule[\s>]/i.test(stripped))) return "pfsense";
+      if (/<pfsense[\s>]/i.test(stripped)) return "pfsense";
+      if (!/<config[\s>]/i.test(stripped) && /<filter[\s>]/i.test(stripped) && /<rule[\s>]/i.test(stripped)) return "pfsense";
       if (/<devices[\s>]/i.test(stripped) || /<vsys[\s>]/i.test(stripped) || /<rulebase[\s>]/i.test(stripped)) return "paloalto";
     }
     if (lower.includes("config firewall policy") && lower.includes("set srcintf") && lower.includes("set dstintf")) return "fortinet";
     if (lower.includes("access-control-policy") || lower.includes("firepower threat defense") || lower.includes("intrusion-policy")) return "cisco";
     if ((lower.includes("from-zone") || lower.includes("to-zone")) && lower.includes("set security")) return "juniper";
-    if (/\btable\b.*\bchain\b/s.test(lower) || lower.includes("type filter hook input")) return "nftables";
-    if (/^\*filter/m.test(lower) || /^-A\s+\w+/m.test(lower)) return "iptables";
+    if (/\btable\s+\w+\s+\w+\s*\{|\bchain\s+\w+\s*\{/.test(lower) || lower.includes("type filter hook input")) return "nftables";
+    if (/^\*filter/m.test(lower) || /^-a\s+\w+/m.test(lower)) return "iptables";
     if (lower.includes("access-list") && (lower.includes(" permit ") || lower.includes(" deny "))) return "cisco";
     return null;
   }
@@ -2199,7 +2200,7 @@
       if (detected) { vendorSel.value = detected; syncComplianceSelector(); }
     };
     reader.onerror = () => { console.error("Failed to read config file for vendor detection"); };
-    reader.readAsText(file.slice(0, 32768));
+    reader.readAsText(file);
   });
 
   // Drag-drop on file-field

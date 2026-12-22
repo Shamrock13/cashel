@@ -10,14 +10,18 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 from cashel.extensions import limiter, csrf
-from cashel._vendor_helpers import ALL_VENDORS, detect_vendor, extract_hostname
+from cashel._vendor_helpers import (
+    ALL_VENDORS,
+    extract_hostname,
+    read_config_text,
+    resolve_vendor,
+)
 from cashel._helpers import (
     _err,
     _make_temp_path,
     _MAX_FILE_BYTES,
     MAX_FILE_LIMIT_MESSAGE,
 )
-from cashel.ftd import is_ftd_config
 from cashel.archive import save_audit, get_entry, list_archive
 from cashel.audit_engine import (
     _findings_to_strings,
@@ -156,20 +160,10 @@ def api_audit():
     upload.save(temp_path)
 
     try:
-        sample = open(temp_path, encoding="utf-8", errors="ignore").read(4096)
-
-        if vendor in ("auto", "cisco"):
-            detected = detect_vendor(sample, upload.filename)
-            if vendor == "auto":
-                if not detected:
-                    return _api_err(
-                        "Could not auto-detect vendor. Specify vendor explicitly."
-                    )
-                vendor = detected
-            elif vendor == "cisco":
-                vendor = "ftd" if is_ftd_config(sample) else "asa"
-        elif vendor == "asa" and is_ftd_config(sample):
-            vendor = "ftd"
+        content = read_config_text(temp_path)
+        vendor = resolve_vendor(vendor, content, upload.filename)
+        if not vendor:
+            return _api_err("Could not auto-detect vendor. Specify vendor explicitly.")
 
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
@@ -197,7 +191,7 @@ def api_audit():
                 "summary": summary,
                 "findings": _findings_to_strings(findings),
                 "enriched_findings": findings,
-                "detected_hostname": extract_hostname(vendor, sample),
+                "detected_hostname": extract_hostname(vendor, content),
             }
         )
     except Exception as e:
@@ -466,21 +460,12 @@ def api_diff():
             paths.append(p)
 
         path_a, path_b = paths
-        sample_a = open(path_a, encoding="utf-8", errors="ignore").read(4096)
+        if any(os.path.getsize(p) > _MAX_FILE_BYTES for p in paths):
+            return _api_err(MAX_FILE_LIMIT_MESSAGE, 413)
 
-        if vendor in ("auto", "cisco"):
-            detected = detect_vendor(sample_a, request.files["config_a"].filename)
-            vendor = (
-                detected
-                if vendor == "auto" and detected
-                else (
-                    ("ftd" if is_ftd_config(sample_a) else "asa")
-                    if vendor == "cisco"
-                    else (detected or "asa")
-                )
-            )
-        elif vendor == "asa" and is_ftd_config(sample_a):
-            vendor = "ftd"
+        content_a = read_config_text(path_a)
+        filename_a = request.files["config_a"].filename
+        vendor = resolve_vendor(vendor, content_a, filename_a) or "asa"
 
         result = diff_configs(vendor, path_a, path_b)
         return _api_ok(result)

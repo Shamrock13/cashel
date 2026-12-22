@@ -5,6 +5,8 @@ but includes FTD-specific commands such as access-control-policy, threat-detecti
 and intrusion-policy references.
 """
 
+import re
+
 from ciscoconfparse import CiscoConfParse
 
 from .audit_engine import (
@@ -147,19 +149,18 @@ def _ftd_is_ip_any_any(entry):
 
 # ── Detection ─────────────────────────────────────────────────────────────────
 
-FTD_MARKERS = (
-    "access-control-policy",
-    "firepower threat defense",
-    "firepower-module",
-    "intrusion-policy",
-    "snort",
+# Anchored to statements and header lines. The whole config is searched, so a bare
+# substring match would turn an ASA with an object named "SNORT-SENSOR" into an FTD.
+_FTD_MARKER_RE = re.compile(
+    r"^[ \t]*(?:access-control-policy|firepower-module|intrusion-policy|snort)\b"
+    r"|^[ \t]*(?:[!:#].*|cisco[ \t]+)?firepower threat defense",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
 def is_ftd_config(content: str) -> bool:
     """Return True if the config content contains FTD-specific markers."""
-    lower = content.lower()
-    return any(m in lower for m in FTD_MARKERS)
+    return _FTD_MARKER_RE.search(content) is not None
 
 
 # ── Parser ────────────────────────────────────────────────────────────────────
