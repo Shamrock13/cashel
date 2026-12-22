@@ -392,7 +392,7 @@ def test_saved_auto_add_setting_now_pins(tmp_path, monkeypatch):
     from cashel import settings
 
     path = tmp_path / "settings.json"
-    path.write_text('{"ssh_host_key_policy": "auto_add"}')
+    path.write_text('{"ssh_host_key_policy": "auto_add", "auth_enabled": false}')
     monkeypatch.setattr(settings, "SETTINGS_FILE", str(path))
     assert settings.get_settings()["ssh_host_key_policy"] == "warn"
 
