@@ -10,7 +10,8 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request, send_file
 
 from cashel.extensions import limiter
-from cashel.advisories.assess import VersionError, assess_config, clean_entered
+from cashel.advisories.assess import assess_config, clean_entered
+from cashel.advisories.errors import VersionError
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     VENDOR_DISPLAY,
@@ -304,7 +305,7 @@ def get_demo_index_data() -> tuple[list, list]:
 
 def _safe_exception_detail(exc: Exception) -> str:
     """Return a client-safe exception summary for non-fatal warnings."""
-    if get_settings().get("error_detail") == "full" or DEMO_MODE:
+    if get_settings().get("error_detail") == "full":
         return str(exc)
     return exc.__class__.__name__
 
@@ -516,8 +517,7 @@ def run_audit():
     if upload.tell() > _MAX_FILE_BYTES:
         return jsonify({"error": MAX_FILE_LIMIT_MESSAGE}), 413
     upload.seek(0)
-    suffix = Path(upload.filename).suffix or ".txt"
-    temp_path = _make_temp_path(suffix)
+    temp_path = _make_temp_path()
     upload.save(temp_path)
 
     try:
@@ -538,7 +538,7 @@ def run_audit():
         entered_version = clean_entered(vendor, request.form.get("software_version"))
     except VersionError as exc:
         os.remove(temp_path)
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"error": exc.message}), 400
 
     detected_hostname = extract_hostname(vendor, content)
 
@@ -684,10 +684,8 @@ def run_diff():
 
     upload_a = request.files["config_a"]
     upload_b = request.files["config_b"]
-    suffix_a = Path(upload_a.filename).suffix or ".txt"
-    suffix_b = Path(upload_b.filename).suffix or ".txt"
-    path_a = _make_temp_path(suffix_a)
-    path_b = _make_temp_path(suffix_b)
+    path_a = _make_temp_path()
+    path_b = _make_temp_path()
     upload_a.save(path_a)
     upload_b.save(path_b)
 
@@ -917,8 +915,7 @@ def bulk_audit():
         if upload.filename == "":
             continue
 
-        suffix = Path(upload.filename).suffix or ".txt"
-        temp_path = _make_temp_path(suffix)
+        temp_path = _make_temp_path()
         upload.save(temp_path)
 
         result_entry = {

@@ -7,12 +7,11 @@ from flask import Blueprint, g, jsonify, request, send_file
 from cashel._helpers import _require_role
 from cashel.advisories import store
 from cashel.advisories.assess import (
-    VersionError,
     assess,
     clean_entered,
     recheck_entry,
 )
-from cashel.advisories.feeds import FeedError
+from cashel.advisories.errors import AdvisoryError, FeedError
 from cashel.advisories.versions import PRODUCTS
 from cashel.archive import get_entry
 from cashel.auth_audit import AUTH_SETTINGS_CHANGED, log_auth_event
@@ -68,8 +67,8 @@ def advisory_check():
                 {"globalprotect": known} if isinstance(known, bool) else {},
             )
         )
-    except (VersionError, FeedError) as exc:
-        return jsonify({"error": str(exc)}), 400
+    except AdvisoryError as exc:
+        return jsonify({"error": exc.message}), 400
 
 
 @advisories_bp.route("/advisories/refresh", methods=["POST"])
@@ -96,7 +95,7 @@ def advisory_import():
     try:
         store.import_file(upload.read())
     except FeedError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"error": exc.message}), 400
     _log("import")
     return jsonify(store.status())
 
@@ -108,7 +107,7 @@ def advisory_export():
     try:
         snapshot = store.load()
     except FeedError as exc:
-        return jsonify({"error": str(exc)}), 409
+        return jsonify({"error": exc.message}), 409
     if snapshot is None:
         return jsonify({"error": "There is no advisory data yet."}), 404
     day = datetime.now(timezone.utc).strftime("%Y%m%d")

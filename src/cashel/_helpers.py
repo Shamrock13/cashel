@@ -24,8 +24,11 @@ MAX_FILE_LIMIT_MESSAGE = f"File exceeds the {MAX_FILE_MB} MB per-file limit."
 UPLOAD_FOLDER = os.environ.get("UPLOAD_FOLDER", "/tmp/cashel_uploads")
 
 
-def _make_temp_path(suffix: str) -> str:
-    """Return a writable temp path, preferring UPLOAD_FOLDER with system-temp fallback."""
+def _make_temp_path(suffix: str = ".txt") -> str:
+    """Return a writable temp path, preferring UPLOAD_FOLDER with system-temp fallback.
+
+    *suffix* must be fixed text, never part of an uploaded file's name.
+    """
     candidate = os.path.join(UPLOAD_FOLDER, f"{uuid.uuid4()}{suffix}")
     try:
         fd = os.open(candidate, os.O_CREAT | os.O_WRONLY, 0o600)

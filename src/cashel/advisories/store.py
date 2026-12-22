@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from . import feeds
-from .feeds import FeedError
+from .errors import FeedError
 
 logger = logging.getLogger(__name__)
 
@@ -214,11 +214,13 @@ def refresh() -> bool:
             return False
         try:
             _save(_download(load()))
+        except FeedError as exc:
+            _record_attempt(exc.message)
+            raise
         except Exception as exc:
-            _record_attempt(str(exc) or exc.__class__.__name__)
-            if isinstance(exc, FeedError):
-                raise
-            raise FeedError(f"The advisory refresh failed: {exc}") from exc
+            message = "The advisory refresh failed. The server log has the details."
+            _record_attempt(message)
+            raise FeedError(message) from exc
         _record_attempt("")
         return True
 
@@ -230,8 +232,8 @@ def refresh_in_background() -> threading.Thread:
         try:
             if refresh():
                 logger.info("Advisory data refreshed")
-        except FeedError as exc:
-            logger.warning("Advisory refresh failed: %s", exc)
+        except FeedError:
+            logger.warning("Advisory refresh failed", exc_info=True)
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
@@ -274,7 +276,7 @@ def status() -> dict:
     try:
         snapshot = load()
     except FeedError as exc:
-        return {**result, "last_error": str(exc)}
+        return {**result, "last_error": exc.message}
     if snapshot is None:
         return result
     age = days_since(snapshot["checked_at"])

@@ -157,6 +157,41 @@ def test_single_file_asa_audit_pdf_failure_is_non_fatal(
     assert data["enriched_findings"]
 
 
+def test_public_demo_does_not_show_raw_report_errors(isolated_app, monkeypatch):
+    import cashel.blueprints.audit as audit_mod
+
+    def fail_report(*_args, **_kwargs):
+        raise RuntimeError("/srv/private/chromium")
+
+    monkeypatch.setattr(audit_mod, "DEMO_MODE", True)
+    monkeypatch.setattr(audit_mod, "generate_report", fail_report)
+    _create_admin()
+    data = _post_asa_audit(isolated_app, report="1").get_json()
+    assert data["report_warning"].endswith("RuntimeError")
+
+
+def test_uploaded_name_is_not_part_of_the_temp_path(isolated_app, monkeypatch):
+    import cashel.blueprints.audit as audit_mod
+
+    paths = []
+
+    def run(vendor, path):
+        paths.append(path)
+        return [], None, None
+
+    monkeypatch.setattr(audit_mod, "run_vendor_audit", run)
+    _create_admin()
+    config = (
+        io.BytesIO(
+            b"ASA Version 9.16(4)\nhostname a\naccess-list O extended permit ip any any\n"
+        ),
+        "a.odd name",
+    )
+    resp = isolated_app.post("/audit", data={"vendor": "asa", "config": config})
+    assert resp.status_code == 200
+    assert len(paths) == 1 and paths[0].endswith(".txt") and "odd" not in paths[0]
+
+
 def test_file_audit_archive_path_saves_enriched_findings(isolated_app):
     _create_admin()
 

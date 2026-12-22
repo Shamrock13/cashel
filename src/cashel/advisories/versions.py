@@ -41,8 +41,8 @@ PRODUCTS = {
 # Release numbers as tuples. PAN-OS is always (major, feature, maintenance, hotfix).
 Release = tuple[int, ...]
 
-_PANOS_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-h?(\d+))?")
-_NUMBERS_RE = re.compile(r"\d+(?:\.\d+){1,4}")
+_PANOS_RE = re.compile(r"(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-h?(\d{1,9}))?")
+_NUMBERS_RE = re.compile(r"\d{1,9}(?:\.\d{1,9}){1,4}")
 
 
 def parse(product: str, text: str) -> Release | None:

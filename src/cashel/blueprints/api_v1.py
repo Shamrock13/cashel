@@ -5,19 +5,17 @@ All responses use the envelope: {"ok": bool, "data": ..., "error": str|null}
 """
 
 import os
-from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
 from cashel.extensions import limiter, csrf
 from cashel.advisories import store as advisory_store
 from cashel.advisories.assess import (
-    VersionError,
     assess_config,
     clean_entered,
     recheck_entry,
 )
-from cashel.advisories.feeds import FeedError
+from cashel.advisories.errors import AdvisoryError, VersionError
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     extract_hostname,
@@ -172,8 +170,7 @@ def api_audit():
         return _api_err(MAX_FILE_LIMIT_MESSAGE, 413)
     upload.seek(0)
 
-    suffix = Path(upload.filename).suffix or ".txt"
-    temp_path = _make_temp_path(suffix)
+    temp_path = _make_temp_path()
     upload.save(temp_path)
 
     try:
@@ -184,7 +181,7 @@ def api_audit():
         try:
             version = clean_entered(vendor, request.form.get("software_version"))
         except VersionError as exc:
-            return _api_err(str(exc))
+            return _api_err(exc.message)
 
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
@@ -296,8 +293,8 @@ def api_audit_advisories(entry_id):
         return _api_err("Audit not found.", 404)
     try:
         return _api_ok(recheck_entry(entry, request.form.get("software_version")))
-    except (VersionError, FeedError) as exc:
-        return _api_err(str(exc))
+    except AdvisoryError as exc:
+        return _api_err(exc.message)
 
 
 @api_bp.route("/advisories/status", methods=["GET"])
@@ -533,8 +530,7 @@ def api_diff():
     try:
         for field in ("config_a", "config_b"):
             f = request.files[field]
-            suffix = Path(f.filename).suffix or ".txt"
-            p = _make_temp_path(suffix)
+            p = _make_temp_path()
             f.save(p)
             paths.append(p)
 

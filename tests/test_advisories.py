@@ -6,9 +6,13 @@ import csv
 import gzip
 import io
 import json
+import socket
+import ssl
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -16,7 +20,7 @@ import pytest
 import cashel.db as db_mod
 from cashel import archive, export
 from cashel.advisories import assess, feeds, matching, store, versions
-from cashel.advisories.feeds import FeedError
+from cashel.advisories.errors import FeedError, VersionError
 
 ASA = "ASA Version 9.16(4)57\nhostname edge\naccess-list OUT extended permit ip any any\naccess-group OUT in interface outside\n"
 PANOS = "<!-- sw-version: 11.1.2-h2 -->"
@@ -189,7 +193,7 @@ def test_version_is_read_only_where_the_config_states_it(product, content, expec
 def test_a_release_family_is_not_accepted_as_a_version():
     assert assess.clean_version("paloalto", " v11.1.2-h3 ") == "11.1.2-h3"
     for text in ("11.1", "latest", "11.1.2 or so"):
-        with pytest.raises(assess.VersionError, match="11.1.2-h3"):
+        with pytest.raises(VersionError, match="11.1.2-h3"):
             assess.clean_version("paloalto", text)
 
 
@@ -359,6 +363,45 @@ def test_cut_off_or_short_list_is_not_used(data, monkeypatch):
     data["records"] = RECORDS[:3]
     with pytest.raises(FeedError, match="incomplete"):
         store.refresh()
+
+
+@pytest.mark.parametrize(
+    "error, reason",
+    [
+        (urllib.error.HTTPError("u", 404, "secret", {}, None), "HTTP 404"),
+        (urllib.error.URLError(socket.gaierror(-2, "secret")), "looked up"),
+        (urllib.error.URLError(ssl.SSLError("secret")), "secure connection"),
+        (urllib.error.URLError(ConnectionRefusedError("secret")), "refused"),
+        (TimeoutError("secret"), "timed out"),
+        (OSError("secret"), "cut off"),
+    ],
+)
+def test_download_errors_are_explained_without_raw_text(monkeypatch, error, reason):
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fail)
+    with pytest.raises(FeedError, match=reason) as caught:
+        feeds.fetch_kev()
+    assert "secret" not in caught.value.message
+    assert caught.value.__cause__ is error  # the log still shows it
+
+
+def test_unexpected_refresh_error_goes_to_the_log_only(data, monkeypatch, caplog):
+    def fail(snapshot):
+        raise PermissionError(13, "Permission denied", "/srv/private/snapshot")
+
+    monkeypatch.setattr(store, "_save", fail)
+    store.refresh_in_background().join()
+    assert "server log" in store.status()["last_error"]
+    assert "/srv/private" not in json.dumps(store.status())
+    assert "/srv/private" in caplog.text
+
+
+@pytest.mark.parametrize("product", ["asa", "paloalto", "fortinet"])
+def test_very_long_numbers_are_not_a_version(product):
+    for text in ("9" * 100_000, "9" * 5000 + ".1.2", "9." * 50_000):
+        assert versions.parse(product, text) is None
 
 
 def test_refresh_schedule(data, monkeypatch):
