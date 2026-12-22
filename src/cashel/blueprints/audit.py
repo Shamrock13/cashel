@@ -13,9 +13,10 @@ from cashel.extensions import limiter
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     VENDOR_DISPLAY,
-    detect_vendor,
-    validate_vendor_format,
     extract_hostname,
+    read_config_text,
+    resolve_vendor,
+    validate_vendor_format,
 )
 from cashel._helpers import (
     _err,
@@ -25,7 +26,6 @@ from cashel._helpers import (
     _require_role,
     UPLOAD_FOLDER,
 )
-from cashel.ftd import is_ftd_config
 from cashel.audit_engine import (
     _findings_to_strings,
     _wrap_compliance,
@@ -519,13 +519,12 @@ def run_audit():
     upload.save(temp_path)
 
     try:
-        with open(temp_path, "r", errors="ignore") as f:
-            sample = f.read(16384)
-    except Exception:
-        sample = ""
+        content = read_config_text(temp_path)
+    except OSError:
+        content = ""
 
-    if vendor == "auto":
-        vendor = detect_vendor(sample, upload.filename) or ""
+    # Resolves "auto", and routes Cisco configs to the ASA or FTD parser
+    vendor = resolve_vendor(vendor, content, upload.filename) or ""
 
     if vendor not in ALL_VENDORS:
         os.remove(temp_path)
@@ -533,13 +532,9 @@ def run_audit():
             {"error": "Could not determine vendor. Please select one manually."}
         ), 400
 
-    # Resolve "cisco" (user-facing) or re-route "asa" to "ftd" if file is FTD
-    if vendor in ("cisco", "asa"):
-        vendor = "ftd" if is_ftd_config(sample) else "asa"
+    detected_hostname = extract_hostname(vendor, content)
 
-    detected_hostname = extract_hostname(vendor, sample)
-
-    is_valid, validation_msg = validate_vendor_format(sample, upload.filename, vendor)
+    is_valid, validation_msg = validate_vendor_format(content, upload.filename, vendor)
     if not is_valid:
         os.remove(temp_path)
         return jsonify(
@@ -682,14 +677,13 @@ def run_diff():
     upload_b.save(path_b)
 
     try:
+        if any(os.path.getsize(p) > _MAX_FILE_BYTES for p in (path_a, path_b)):
+            return jsonify({"error": MAX_FILE_LIMIT_MESSAGE}), 413
+
         # Auto-detect or resolve cisco from the first file if needed
         if vendor in ("auto", "cisco", "asa"):
-            with open(path_a, "r", errors="ignore") as f:
-                sample = f.read(16384)
-            if vendor == "auto":
-                vendor = detect_vendor(sample, upload_a.filename) or ""
-            else:
-                vendor = "ftd" if is_ftd_config(sample) else "asa"
+            content = read_config_text(path_a)
+            vendor = resolve_vendor(vendor, content, upload_a.filename) or ""
 
         if vendor not in ALL_VENDORS:
             return jsonify(
@@ -919,23 +913,21 @@ def bulk_audit():
         }
 
         try:
-            with open(temp_path, "r", errors="ignore") as f:
-                sample = f.read(16384)
+            if os.path.getsize(temp_path) > _MAX_FILE_BYTES:
+                result_entry["error"] = MAX_FILE_LIMIT_MESSAGE
+                results.append(result_entry)
+                continue
 
-            vendor = vendor_override
-            if vendor == "auto":
-                vendor = detect_vendor(sample, upload.filename) or ""
+            content = read_config_text(temp_path)
+            vendor = resolve_vendor(vendor_override, content, upload.filename) or ""
 
             if vendor not in ALL_VENDORS:
                 result_entry["error"] = "Could not determine vendor"
                 results.append(result_entry)
                 continue
 
-            if vendor == "asa" and is_ftd_config(sample):
-                vendor = "ftd"
-
             is_valid, validation_msg = validate_vendor_format(
-                sample, upload.filename, vendor
+                content, upload.filename, vendor
             )
             if not is_valid:
                 result_entry["error"] = validation_msg
