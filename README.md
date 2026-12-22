@@ -264,7 +264,7 @@ The Docker build installs Playwright Chromium for PDF generation. First builds c
 
 ### Local Python
 
-Requirements: Python 3.9+.
+Requirements: Python 3.11+.
 
 ```bash
 git clone https://github.com/Shamrock13/cashel.git
