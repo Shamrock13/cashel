@@ -785,13 +785,9 @@ def parse_nftables(filepath: str) -> tuple[list, str | None]:
     if not stripped:
         return [], "Empty nftables ruleset file."
 
-    # Try JSON first
     if stripped.startswith("{") or stripped.startswith("["):
-        tables, err = _parse_nftables_json(stripped)
-        if not err:
-            return tables, None
+        return _parse_nftables_json(stripped)
 
-    # Fallback to text format
     if not re.search(r"\btable\b|\bchain\b", content):
         return [], (
             "Unrecognized format: expected 'nft list ruleset' text output "

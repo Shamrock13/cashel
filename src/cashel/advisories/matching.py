@@ -170,7 +170,7 @@ def _read_entry(product: str, entry: dict) -> list[_Range] | None:
         return [_Range(status, text, low, train_only=low is not None, changes=changes)]
 
     highs = [parse(product, part) for part in limits]
-    if None in highs:
+    if None in highs or (inclusive and len(highs) > 1):
         return None
     releases = sorted(high for high in highs if high)
     if len(releases) > 1 and status == "affected":
@@ -195,6 +195,21 @@ def _within(release: Release, item: _Range) -> bool:
     return release <= item.high if item.inclusive else release < item.high
 
 
+def _status_at(release: Release, item: _Range) -> str:
+    """Follow the status changes inside a range up to *release*.
+
+    A fix in an older train says nothing certain about a newer one, so only a
+    fix in the release's own train clears it.
+    """
+    status = item.status
+    for at, changed in sorted(item.changes, key=lambda change: change[0]):
+        if at > release:
+            break
+        if changed != "unaffected" or _train(at) == _train(release):
+            status = changed
+    return status
+
+
 def _panos_status(release: Release, item: _Range) -> str | None:
     """PAN-OS fixes land in several maintenance releases of one train.
 
@@ -205,8 +220,11 @@ def _panos_status(release: Release, item: _Range) -> str | None:
     if _train(release) != _train(item.low) or release < item.low:
         return None
     points = dict(item.changes)
-    if item.high is not None and item.status == "affected":
-        points.setdefault(item.high, "unaffected")
+    end = item.high
+    if end is not None and item.inclusive:
+        end = (*end[:3], end[3] + 1)  # "through 11.1.6-h3" ends before 11.1.6-h4
+    if end is not None and item.status == "affected":
+        points.setdefault(end, "unaffected")
     same_base = [p for p in points if p[:3] == release[:3] and p <= release]
     if same_base:
         return points[max(same_base)]
@@ -216,7 +234,7 @@ def _panos_status(release: Release, item: _Range) -> str | None:
     whole = [p for p in points if p[3] == 0 and p <= release]
     if whole:
         return points[max(whole)]
-    if item.high is not None and item.status != "affected" and release >= item.high:
+    if end is not None and item.status != "affected" and release >= end:
         return None
     return item.status
 
@@ -245,7 +263,7 @@ def _evaluate_block(product: str, release: Release, block: dict) -> Verdict:
                     statuses.append((status, item))
                 continue
         if _within(release, item):
-            statuses.append((item.status, item))
+            statuses.append((_status_at(release, item), item))
         elif (
             item.status == "affected"
             and item.high

@@ -11,6 +11,7 @@ import time
 
 _CHUNK = 65536
 _POLL = 0.05
+MAX_BYTES = 50 * 1024 * 1024  # twice the largest config that can be uploaded
 _QUIET = 1.0  # seconds of silence before a line is accepted as the first prompt
 
 _PAGER_RE = re.compile(r"(?:<--- More --->|--More--|---\(more[^)\n]*\)---)[ \r]*$")
@@ -26,6 +27,28 @@ class DeviceReadError(RuntimeError):
     """The device did not answer in full."""
 
 
+class ReadLimit:
+    """Ends a read that runs too long or too large, even while data keeps coming."""
+
+    def __init__(self, max_seconds: float):
+        self._max_seconds = max_seconds
+        self._deadline = time.monotonic() + max_seconds
+        self._received = 0
+
+    def check(self, what: str, received: int = 0) -> None:
+        self._received += received
+        if time.monotonic() > self._deadline:
+            raise DeviceReadError(
+                f"Timed out {what} after {self._max_seconds:g} seconds. The output "
+                "may be incomplete and was not audited."
+            )
+        if self._received > MAX_BYTES:
+            raise DeviceReadError(
+                f"The device sent more than {MAX_BYTES // 1024 // 1024} MB {what}, "
+                "so the read was stopped and nothing was audited."
+            )
+
+
 def _clean(text: str) -> str:
     text = _ERASE_RE.sub("", _ANSI_RE.sub("", text))
     return text.replace("\r", "")
@@ -35,7 +58,7 @@ class DeviceShell:
     def __init__(self, channel, idle_timeout: float = 30, max_seconds: float = 90):
         self._channel = channel
         self._idle_timeout = idle_timeout
-        self._deadline = time.monotonic() + max_seconds
+        self._limit = ReadLimit(max_seconds)
         self.prompt = ""
         self._base = ""
         self._prompt_re = _PROMPT_RE
@@ -45,16 +68,19 @@ class DeviceShell:
 
     def _read(self, done, what: str) -> str:
         """Collect output until ``done(last_line, quiet_seconds)`` is true."""
+        pages: list[str] = []  # finished pages, already cut at the pager
         parts: list[str] = []
         tail = ""
         pending = b""
         last_data = time.monotonic()
         while True:
+            self._limit.check(what)
             now = time.monotonic()
             if self._channel.recv_ready():
                 chunk = self._channel.recv(_CHUNK)
                 if not chunk:
                     raise DeviceReadError(f"The device closed the session {what}.")
+                self._limit.check(what, len(chunk))
                 last_data = now
                 pending += chunk
                 # Keep a character split across two packets for the next read.
@@ -64,17 +90,18 @@ class DeviceShell:
                 tail = (tail + text)[-2000:]
                 if pager := _PAGER_RE.search(_ANSI_RE.sub("", tail)):
                     joined = _ANSI_RE.sub("", "".join(parts))
-                    parts = [joined[: joined.rindex(pager.group(0))]]
+                    pages.append(joined[: joined.rindex(pager.group(0))])
+                    parts = []
                     tail = ""
                     self._channel.send(" ")
                 continue
             last_line = _clean(tail).rsplit("\n", 1)[-1]
             if done(last_line, now - last_data):
-                return _clean("".join(parts))
+                return _clean("".join(pages + parts))
             if self._channel.closed or self._channel.exit_status_ready():
                 if not self._channel.recv_ready():
                     raise DeviceReadError(f"The device closed the session {what}.")
-            elif now - last_data > self._idle_timeout or now > self._deadline:
+            elif now - last_data > self._idle_timeout:
                 raise DeviceReadError(
                     f"Timed out {what}. The device prompt did not come back, so "
                     "the output may be incomplete and was not audited."

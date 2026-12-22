@@ -183,7 +183,7 @@ def api_audit():
         except VersionError as exc:
             return _api_err(exc.message)
 
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
             raw = run_compliance_checks(

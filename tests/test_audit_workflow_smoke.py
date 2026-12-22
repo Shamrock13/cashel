@@ -175,7 +175,7 @@ def test_uploaded_name_is_not_part_of_the_temp_path(isolated_app, monkeypatch):
 
     paths = []
 
-    def run(vendor, path):
+    def run(vendor, path, content):
         paths.append(path)
         return [], None, None
 

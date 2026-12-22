@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import re
+import socket
 import tempfile
 import uuid
 
-from .ssh_shell import DeviceReadError, DeviceShell
+from .ssh_shell import DeviceReadError, DeviceShell, ReadLimit
 
 try:
     import paramiko  # type: ignore[import-untyped]
@@ -146,11 +147,25 @@ def _make_client(
     return client
 
 
-def _exec(client, command: str, timeout: int, failed: str) -> str:
+def _exec(client, command: str, timeout: int, max_seconds: float, failed: str) -> str:
     """Run one command to its end and return its output."""
+    limit = ReadLimit(max_seconds)
+    what = "reading the configuration"
     _, stdout, _ = client.exec_command(command, timeout=timeout)
-    out = stdout.read().decode("utf-8", errors="ignore")
-    if stdout.channel.recv_exit_status() != 0 or not out.strip():
+    channel = stdout.channel
+    chunks = []
+    try:
+        while chunk := channel.recv(65536):
+            limit.check(what, len(chunk))
+            chunks.append(chunk)
+    except socket.timeout as exc:
+        raise DeviceReadError(
+            f"The host stopped answering while {what}, so nothing was audited."
+        ) from exc
+    if not channel.status_event.wait(timeout):
+        raise DeviceReadError("The host did not say whether the command worked.")
+    out = b"".join(chunks).decode("utf-8", errors="ignore")
+    if channel.recv_exit_status() != 0 or not out.strip():
         raise RuntimeError(failed)
     return out
 
@@ -225,12 +240,13 @@ def _pull_juniper(shell: DeviceShell, *_) -> str:
 # ── Hosts (single command) ────────────────────────────────────────────────────
 
 
-def _pull_pfsense(client, timeout: int) -> str:
+def _pull_pfsense(client, timeout: int, max_seconds: float) -> str:
     """Needs an SSH user with shell access, not only the menu."""
     out = _exec(
         client,
         "cat /conf/config.xml",
         timeout,
+        max_seconds,
         "Could not read /conf/config.xml. The SSH user needs shell access.",
     )
     if "</pfsense>" not in out and "</opnsense>" not in out:
@@ -238,22 +254,24 @@ def _pull_pfsense(client, timeout: int) -> str:
     return out
 
 
-def _pull_iptables(client, timeout: int) -> str:
+def _pull_iptables(client, timeout: int, max_seconds: float) -> str:
     """Needs root, or sudo without a password."""
     return _exec(
         client,
         "iptables-save 2>/dev/null || sudo -n iptables-save 2>/dev/null",
         timeout,
+        max_seconds,
         "iptables-save failed. Check permissions and that iptables is installed.",
     )
 
 
-def _pull_nftables(client, timeout: int) -> str:
+def _pull_nftables(client, timeout: int, max_seconds: float) -> str:
     """Needs root, or sudo without a password."""
     return _exec(
         client,
         "nft list ruleset 2>/dev/null || sudo -n nft list ruleset 2>/dev/null",
         timeout,
+        max_seconds,
         "nft list ruleset failed. Check permissions and that nftables is installed.",
     )
 
@@ -330,7 +348,7 @@ def connect_and_pull(
             shell = DeviceShell(channel, int(timeout), max_seconds)
             content = _SHELL_PULLERS[vendor](shell, password, enable_password)
         else:
-            content = _EXEC_PULLERS[vendor](client, int(timeout))
+            content = _EXEC_PULLERS[vendor](client, int(timeout), max_seconds)
     finally:
         client.close()
 

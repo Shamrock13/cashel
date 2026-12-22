@@ -36,8 +36,14 @@ def read_problems(vendor: str, text: str, parsed) -> list[str]:
             return ["no Junos configuration statements were found in this file"]
         if _open_braces(text) > 0:
             return ["the config stops in the middle of a section"]
-    if vendor == "nftables" and _open_braces(text) > 0:
-        return ["the ruleset stops in the middle of a table"]
+    if vendor == "nftables":
+        if text.lstrip().startswith(("{", "[")):
+            return [
+                "only default policies are checked in an nftables JSON export. "
+                "Audit the text from 'nft list ruleset' to check every rule"
+            ]
+        if _open_braces(text) > 0:
+            return ["the ruleset stops in the middle of a table"]
     if vendor == "iptables":
         tables = len(re.findall(r"^\*\w+", text, re.MULTILINE))
         commits = len(re.findall(r"^COMMIT\b", text, re.MULTILINE))
