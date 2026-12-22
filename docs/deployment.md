@@ -53,6 +53,7 @@ Set `CASHEL_PDF_PAGE_FORMAT` to override the default `Letter` page size, or
 | `CASHEL_ADVISORY_REFRESH` | No | `1` | Set to `0` to stop the daily advisory download, for example on a server without internet access. |
 | `CASHEL_ADVISORY_DIR` | No | `advisories` beside `CASHEL_DB` | Where advisory data is kept. Must persist across restarts. |
 | `CASHEL_DB` | No | `/data/cashel.db` | SQLite database path. |
+| `SETTINGS_FILE` | No | `/data/settings.json` in the Docker image, else `~/.config/cashel/settings.json` | Settings, including email and the login switch. Must persist across restarts. |
 | `UPLOAD_FOLDER` | No | `/tmp/cashel_uploads` | Temporary uploaded config storage. Use `/data/uploads` in Docker/Render so the path is writable. |
 | `REPORTS_FOLDER` | No | `/tmp/cashel_reports` | Generated report storage. Use `/data/reports` in Docker/Render. |
 | `PLAYWRIGHT_BROWSERS_PATH` | No | Playwright default | Browser install path. Docker images set this to `/ms-playwright` for non-root PDF rendering. |
@@ -98,6 +99,7 @@ services:
       CASHEL_SECRET: "${CASHEL_SECRET}"
       CASHEL_KEY_FILE: /keys/cashel.key
       CASHEL_DB: /data/cashel.db
+      SETTINGS_FILE: /data/settings.json
       CASHEL_SECURE_COOKIES: "true"
       WEB_CONCURRENCY: "1"
     volumes:
@@ -205,6 +207,7 @@ UPLOAD_FOLDER=/data/uploads
 REPORTS_FOLDER=/data/reports
 CASHEL_KEY_FILE=/data/cashel.key
 CASHEL_DB=/data/cashel.db
+SETTINGS_FILE=/data/settings.json
 WEB_CONCURRENCY=1
 ```
 
@@ -228,6 +231,7 @@ services:
       CASHEL_SECRET: "${CASHEL_SECRET}"
       CASHEL_KEY_FILE: /keys/cashel.key
       CASHEL_DB: /data/cashel.db
+      SETTINGS_FILE: /data/settings.json
       CASHEL_SECURE_COOKIES: "true"
     volumes:
       - ./data:/data
@@ -283,23 +287,34 @@ After setup, auth is enabled automatically. Store the admin credentials somewher
 
 ## Persistent Volumes
 
-Two paths **must** survive container restarts and re-deploys:
+Three paths **must** survive container restarts and re-deploys:
 
 | Path | Contents | Risk if lost |
 |---|---|---|
-| `/data/cashel.db` | All audits, history, users, schedules, settings | **All data lost** |
+| `/data/cashel.db` | All audits, history, users, schedules | **All data lost** |
 | `/keys/cashel.key` (or `CASHEL_KEY_FILE`) | Fernet encryption key | Encrypted SSH passwords and API keys become unreadable |
+| `/data/settings.json` (or `SETTINGS_FILE`) | Settings, such as email and alerts | Settings return to their defaults. Login stays required once there are users. |
 
-Back up both. The database is a single SQLite file — a simple `cp` or `rsync` is sufficient.
+Back up all three. Do not copy `cashel.db` with `cp` while Cashel is running: recent changes are in a second file (`cashel.db-wal`), so the copy can miss them. This command makes a complete copy from the running container:
 
 ```bash
-# Quick backup
-cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
+docker exec cashel python -c "import sqlite3; sqlite3.connect('/data/cashel.db').backup(sqlite3.connect('/data/backup.db'))"
+docker cp cashel:/data/backup.db "backups/cashel_$(date +%Y%m%d).db"
+docker cp cashel:/data/cashel.key backups/   # or your CASHEL_KEY_FILE
+docker cp cashel:/data/settings.json backups/
 ```
+
+To restore, stop Cashel, delete `cashel.db-wal` and `cashel.db-shm`, put the copy back as `cashel.db`, and start it again.
 
 ---
 
 ## Upgrade Procedure
+
+**Once, if `/data/settings.json` does not exist yet:** earlier Docker images kept settings inside the container, where an upgrade deletes them. Move them to the data volume before you replace the container, and set `SETTINGS_FILE=/data/settings.json` in your compose file:
+
+```bash
+docker exec cashel cp /home/cashel/.config/cashel/settings.json /data/settings.json
+```
 
 1. Pull the new image:
    ```bash
@@ -315,6 +330,8 @@ cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
    ```
 
 No manual database migrations are required. The schema uses `CREATE TABLE IF NOT EXISTS` — new tables and columns are added automatically on startup.
+
+To go back to the earlier version, start the previous image again. Upgrades only add tables and columns, so the earlier version can read the database. Restore the backup from before the upgrade only if the data itself is wrong.
 
 ---
 

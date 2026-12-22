@@ -153,6 +153,53 @@ class AddressScope:
         return everything or set(other.unresolved) <= set(self.unresolved)
 
 
+def _blocks(lo: int, hi: int, bits: int) -> Iterable[tuple[int, int]]:
+    """Split a range into aligned blocks, as (host bits, block number)."""
+    while lo <= hi:
+        size = min((lo & -lo).bit_length() - 1 if lo else bits, bits)
+        while (1 << size) > hi - lo + 1:
+            size -= 1
+        yield size, lo >> size
+        lo += 1 << size
+
+
+class ScopeIndex:
+    """Finds the scopes that could cover another one.
+
+    Comparing every pair of rules takes minutes for a policy with thousands of
+    them. A scope that covers another one holds its first address, or one of its
+    unresolved names, so only those need the full ``covers`` test.
+    """
+
+    def __init__(self) -> None:
+        self._found: dict[tuple, list[int]] = {}
+        self._sizes: dict[str, set[int]] = {"v4": set(), "v6": set()}
+
+    def add(self, position: int, scope: AddressScope) -> None:
+        for family, ranges, bits in (("v4", scope.v4, 32), ("v6", scope.v6, 128)):
+            for lo, hi in ranges:
+                for size, number in _blocks(lo, hi, bits):
+                    self._sizes[family].add(size)
+                    key = (family, size, number)
+                    self._found.setdefault(key, []).append(position)
+        names = ("*",) if scope == AddressScope.any() else scope.unresolved
+        for name in dict.fromkeys(names):
+            self._found.setdefault(("name", name), []).append(position)
+
+    def candidates(self, scope: AddressScope) -> list[list[int]] | None:
+        """Positions that may cover *scope*, or None when all of them may."""
+        keys: list[tuple]
+        if scope.v4 or scope.v6:
+            family, ranges = ("v4", scope.v4) if scope.v4 else ("v6", scope.v6)
+            first = ranges[0][0]
+            keys = [(family, size, first >> size) for size in self._sizes[family]]
+        elif scope.unresolved:
+            keys = [("name", scope.unresolved[0]), ("name", "*")]
+        else:
+            return None
+        return [self._found[key] for key in keys if key in self._found]
+
+
 # Port names shared by the vendor CLIs.
 PORT_NAMES: dict[str, int] = {
     "aol": 5190,

@@ -15,6 +15,7 @@ services:
       - REPORTS_FOLDER=/data/reports
       - CASHEL_KEY_FILE=/data/cashel.key
       - CASHEL_DB=/data/cashel.db
+      - SETTINGS_FILE=/data/settings.json
     restart: unless-stopped
 
 volumes:

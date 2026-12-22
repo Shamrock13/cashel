@@ -757,7 +757,7 @@ def check_deny_all_forti(policies):
 
 def check_redundant_rules_forti(policies):
     findings = []
-    seen = []
+    seen = set()
     for p in policies:
         if p.get("status") == "disable":
             continue
@@ -805,7 +805,7 @@ def check_redundant_rules_forti(policies):
                 )
             )
         else:
-            seen.append(sig)
+            seen.add(sig)
     return findings
 
 

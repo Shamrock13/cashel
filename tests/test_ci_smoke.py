@@ -11,6 +11,7 @@ import pytest
 
 import cashel.db as db_mod
 from cashel import user_store as us
+from cashel.settings import save_settings
 from cashel.export import to_csv, to_json, to_sarif
 from cashel.remediation import generate_plan
 from cashel.reporter import generate_report, write_report_sidecar
@@ -63,6 +64,7 @@ def ci_client(tmp_path, monkeypatch):
     web_mod.app.config["RATELIMIT_ENABLED"] = False
     client = web_mod.app.test_client()
     us.create_user("ciadmin", "supersecretpass1", "admin")
+    save_settings({"auth_enabled": False})
 
     try:
         yield client

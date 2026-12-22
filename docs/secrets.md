@@ -31,6 +31,7 @@ Back up these together:
 
 - SQLite database
 - `CASHEL_KEY_FILE`
+- `SETTINGS_FILE`
 - Reports if you need historical evidence artifacts
 
 If the database is restored without the matching Fernet key, scheduled SSH credentials and other encrypted values may be unrecoverable.

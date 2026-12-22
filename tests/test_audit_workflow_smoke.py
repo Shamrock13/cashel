@@ -11,6 +11,7 @@ import pytest
 
 import cashel.db as db_mod
 from cashel import user_store as us
+from cashel.settings import save_settings
 from cashel.archive import get_entry
 
 
@@ -80,7 +81,9 @@ def _post_asa_audit(client, **form):
 
 
 def _create_admin():
-    return us.create_user("auditadmin", "supersecretpass1", "admin")
+    user = us.create_user("auditadmin", "supersecretpass1", "admin")
+    save_settings({"auth_enabled": False})
+    return user
 
 
 def _index_template() -> str:
