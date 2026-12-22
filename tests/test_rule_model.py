@@ -577,6 +577,17 @@ GCP_RULE = {
     "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}],
     "sourceRanges": ["10.0.0.0/8"],
 }
+AWS_RULE = {"IpProtocol": "-1", "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}
+AZURE_RULE = {
+    "name": "rdp",
+    "access": "Allow",
+    "direction": "Inbound",
+    "priority": 100,
+    "protocol": "Tcp",
+    "sourceAddressPrefix": "*",
+    "destinationAddressPrefix": "*",
+    "destinationPortRange": "3389",
+}
 AWS_GROUP = {"GroupId": "sg-1", "GroupName": "web", "IpPermissions": []}
 AZURE_NSG = {"name": "nsg", "securityRules": []}
 
@@ -611,6 +622,146 @@ def test_cloud_entries_that_are_skipped_make_the_audit_incomplete(
     summary = _build_summary(audit(vendor, json.dumps(entries)))
     assert (summary["status"] == "complete") is complete
     assert (summary["score"] is not None) is complete
+
+
+def _cloud_summary(audit, vendor, entry):
+    import json
+
+    from cashel.audit_engine import _build_summary
+
+    findings = audit(vendor, json.dumps([entry]))
+    return _build_summary(findings), str(findings)
+
+
+MALFORMED_LISTS = [None, {}, "", "x", 0, True, ["x"], [None], [{}], [[]]]
+
+
+@pytest.mark.parametrize("value", MALFORMED_LISTS, ids=repr)
+@pytest.mark.parametrize(
+    "vendor, entry, key",
+    [
+        ("aws", AWS_GROUP, "IpPermissions"),
+        ("aws", AWS_GROUP, "IpPermissionsEgress"),
+        ("azure", AZURE_NSG, "securityRules"),
+        ("azure", AZURE_NSG, "defaultSecurityRules"),
+        ("gcp", GCP_RULE, "allowed"),
+        ("gcp", GCP_RULE, "sourceRanges"),
+    ],
+)
+def test_a_malformed_rule_list_is_incomplete(audit, vendor, entry, key, value):
+    summary, _ = _cloud_summary(audit, vendor, {**entry, key: value})
+    assert (summary["status"], summary["score"]) == ("incomplete", None)
+
+
+@pytest.mark.parametrize(
+    "vendor, change",
+    [
+        ("aws", {"IpProtocol": None}),
+        ("aws", {"IpRanges": []}),
+        ("aws", {"IpRanges": {}}),
+        ("aws", {"IpRanges": [{"CidrIp": None}]}),
+        ("aws", {"IpRanges": [{"CidrIp": "anywhere"}]}),
+        ("aws", {"FromPort": "22"}),
+        ("azure", {"access": None}),
+        ("azure", {"access": "allow"}),
+        ("azure", {"direction": "In"}),
+        ("azure", {"priority": "first"}),
+        ("azure", {"sourceAddressPrefix": None}),
+        ("azure", {"sourceAddressPrefix": ["*"]}),
+        ("azure", {"destinationPortRange": 3389}),
+        ("gcp", {"disabled": "false"}),
+        ("gcp", {"sourceRanges": ["anywhere"]}),
+        ("gcp", {"allowed": [{"IPProtocol": "tcp", "ports": [22]}]}),
+    ],
+)
+def test_a_malformed_cloud_rule_is_incomplete(audit, vendor, change):
+    entry = {
+        "aws": lambda: {**AWS_GROUP, "IpPermissions": [{**AWS_RULE, **change}]},
+        "azure": lambda: {**AZURE_NSG, "securityRules": [{**AZURE_RULE, **change}]},
+        "gcp": lambda: {**GCP_RULE, **change},
+    }[vendor]()
+    summary, _ = _cloud_summary(audit, vendor, entry)
+    assert (summary["status"], summary["score"]) == ("incomplete", None)
+
+
+def test_the_readable_rules_of_a_malformed_group_are_still_checked(audit):
+    group = {**AWS_GROUP, "IpPermissions": [AWS_RULE, "broken"]}
+    summary, findings = _cloud_summary(audit, "aws", group)
+    assert summary["status"] == "incomplete"
+    assert "1 rule in the AWS security groups could not be read" in findings
+    assert "ALL traffic allowed inbound" in findings
+
+
+# ── Azure export layouts and rule order ───────────────────────────────────────
+
+
+def _nested(rule):
+    return {"name": rule["name"], "properties": rule}
+
+
+@pytest.mark.parametrize(
+    "nsg",
+    [
+        {"name": "nsg", "securityRules": [AZURE_RULE]},
+        {"name": "nsg", "properties": {"securityRules": [_nested(AZURE_RULE)]}},
+        {
+            "name": "nsg",
+            "securityRules": [
+                {
+                    **AZURE_RULE,
+                    "sourceAddressPrefix": None,
+                    "sourceAddressPrefixes": ["10.0.0.0/8", "0.0.0.0/0"],
+                }
+            ],
+        },
+    ],
+    ids=["az cli", "arm", "source list"],
+)
+def test_open_rdp_is_found_in_every_azure_layout(audit, nsg):
+    summary, findings = _cloud_summary(audit, "azure", nsg)
+    assert "RDP port 3389 open to Any source" in findings
+    assert summary["score"] == 87
+
+
+@pytest.mark.parametrize(
+    "later, shadowed",
+    [
+        ({"destinationPortRange": "3389"}, True),
+        ({"destinationPortRange": "443"}, False),
+        ({"destinationPortRange": "3000-4000"}, False),
+        ({"protocol": "Udp"}, False),
+        ({"sourceAddressPrefix": "10.1.0.0/16"}, True),
+        ({"sourceAddressPrefix": "192.168.0.0/16"}, False),
+        ({"sourceAddressPrefix": "*"}, False),
+        ({"destinationAddressPrefix": "10.2.0.0/16"}, True),
+        ({"sourcePortRange": "1024"}, True),
+    ],
+)
+def test_azure_shadowing_compares_the_whole_rule(later, shadowed):
+    from cashel.rule_quality import check_shadow_rules_azure
+
+    first = {**AZURE_RULE, "sourceAddressPrefix": "10.0.0.0/8"}
+    second = {**first, "name": "later", "priority": 200, **later}
+    nsg = {"name": "nsg", "securityRules": [second, first]}
+    assert bool(check_shadow_rules_azure([nsg])) is shadowed
+
+
+@pytest.mark.parametrize(
+    "first, second, shadowed",
+    [
+        ({"destination_port": "443"}, {"destination_port": "80"}, False),
+        ({"destination_port": "443"}, {"destination_port": "443"}, True),
+        ({}, {"destination_port": "80"}, True),
+        ({"destination_port": "443"}, {}, False),
+        ({"disabled": True}, {"destination_port": "80"}, False),
+    ],
+)
+def test_pfsense_shadowing_compares_ports(first, second, shadowed):
+    from cashel.rule_quality import check_shadow_rules_pfsense
+
+    rule = {"interface": "wan", "source": "1", "destination": "1", "protocol": "tcp"}
+    rules = [{**rule, "descr": "a", **first}, {**rule, "descr": "b", **second}]
+    assert bool(check_shadow_rules_pfsense(rules)) is shadowed
 
 
 @pytest.mark.parametrize("framework", [None, "cis", "pci", "nist", "stig"])

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import re
 
-from ._vendor_helpers import has_azure_rules
-
 _JUNOS_STATEMENT_RE = re.compile(
     r"^\s*(?:set|deactivate)\s+(?:version|system|interfaces|security|groups|applications|"
     r"routing-options|protocols|policy-options|firewall|snmp|logical-systems|vlans)\b"
@@ -22,27 +20,6 @@ _JUNOS_STATEMENT_RE = re.compile(
 _FORTIOS_RE = re.compile(r"^\s*config (?:system|firewall)\b", re.MULTILINE)
 
 
-def _is_aws_group(item) -> bool:
-    # AWS always lists IpPermissions, even for a group with no inbound rules.
-    return isinstance(item, dict) and "IpPermissions" in item
-
-
-def _is_gcp_rule(item) -> bool:
-    """Whether the GCP checks can read this rule. Anything else they skip."""
-    if not isinstance(item, dict) or item.get("direction") not in {"INGRESS", "EGRESS"}:
-        return False
-    return any(
-        isinstance(item.get(key), list) and item[key] for key in ("allowed", "denied")
-    )
-
-
-_CLOUD_ENTRIES = {
-    "aws": (_is_aws_group, "AWS security groups"),
-    "azure": (has_azure_rules, "Azure network security groups"),
-    "gcp": (_is_gcp_rule, "GCP firewall rules"),
-}
-
-
 def _open_braces(text: str) -> int:
     """Unclosed braces, ignoring comments and quoted strings."""
     stripped = re.sub(r'/\*.*?\*/|"(?:[^"\\]|\\.)*"|#[^\n]*', "", text, flags=re.DOTALL)
@@ -51,16 +28,6 @@ def _open_braces(text: str) -> int:
 
 def read_problems(vendor: str, text: str, parsed) -> list[str]:
     """Reasons the file is not a complete export for this vendor."""
-    if vendor in _CLOUD_ENTRIES:
-        if not parsed:
-            return ["the file contains no firewall rules or groups"]
-        is_entry, label = _CLOUD_ENTRIES[vendor]
-        unread = sum(not is_entry(item) for item in parsed)
-        if unread == len(parsed):
-            return [f"no {label} were found in this file"]
-        if unread:
-            return [f"{unread} of {len(parsed)} entries could not be read as {label}"]
-        return []
     if vendor == "pfsense":
         if re.search(r"<filter[\s/>]", text):
             return []

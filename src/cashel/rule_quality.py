@@ -15,7 +15,7 @@ import hashlib
 import json
 
 from .models.findings import make_finding
-from .models.rules import NormalizedRule, ScopeIndex
+from .models.rules import AddressScope, NormalizedRule, ScopeIndex
 
 
 def _f(
@@ -340,24 +340,28 @@ def check_shadow_rules_pfsense(rules):
     # Group by interface — pfSense evaluates rules per interface independently
     by_intf: dict = {}
     for r in rules:
+        if r.get("disabled"):
+            continue
         intf = r.get("interface", "")
         by_intf.setdefault(intf, []).append(r)
 
     for intf, intf_rules in by_intf.items():
-        active = []  # list of (name, src, dst, proto)
+        active = []  # list of (name, src, dst, proto, ports)
 
         for r in intf_rules:
             name = r.get("descr") or "unnamed"
             src = r.get("source", "")
             dst = r.get("destination", "")
             proto = (r.get("protocol") or "any").lower()
+            ports = (r.get("source_port") or "", r.get("destination_port") or "")
 
-            for e_name, e_src, e_dst, e_proto in active:
+            for e_name, e_src, e_dst, e_proto, e_ports in active:
                 src_covered = (e_src == "1") or (e_src == src)
                 dst_covered = (e_dst == "1") or (e_dst == dst)
                 proto_covered = (e_proto == "any") or (e_proto == proto)
+                ports_covered = all(e in ("", p) for e, p in zip(e_ports, ports))
 
-                if src_covered and dst_covered and proto_covered:
+                if src_covered and dst_covered and proto_covered and ports_covered:
                     intf_label = intf or "unknown"
                     findings.append(
                         _f(
@@ -389,7 +393,7 @@ def check_shadow_rules_pfsense(rules):
                     )
                     break
 
-            active.append((name, src, dst, proto))
+            active.append((name, src, dst, proto, ports))
 
     return findings
 
@@ -463,7 +467,7 @@ def check_shadow_rules_asa(parse, vendor: str = "asa"):
 
 # ── Azure NSG ────────────────────────────────────────────────────────────────
 
-_AZURE_ANY = {"*", "internet", "any", "0.0.0.0/0", "::/0"}
+_AZURE_ANY = {"*", "any"}
 
 
 def _azure_shadow_id(
@@ -486,14 +490,54 @@ def _azure_shadow_id(
     return f"CASHEL-AZURE-REDUNDANCY-{digest}"
 
 
-def _azure_src_any(props):
-    return props.get("sourceAddressPrefix", "").lower() in _AZURE_ANY
+def _azure_addresses(props, side) -> AddressScope:
+    """Addresses on one side ("source" or "destination") of an NSG rule."""
+    names = _azure_list_or_single(
+        props, f"{side}AddressPrefix", f"{side}AddressPrefixes"
+    ) + [
+        str(group.get("id", "")) if isinstance(group, dict) else str(group)
+        for group in props.get(f"{side}ApplicationSecurityGroups") or []
+    ]
+    if not names or any(name.lower() in _AZURE_ANY for name in names):
+        return AddressScope.any()
+    return AddressScope.union(
+        AddressScope.network(name) or AddressScope.unknown(name.lower())
+        for name in names
+    )
 
 
-def _azure_port_any(props):
-    port = props.get("destinationPortRange", "")
-    multi = props.get("destinationPortRanges", [])
-    return port == "*" or (not port and not multi)
+def _azure_ports(props, side) -> tuple[tuple[int, int], ...]:
+    ports = _azure_list_or_single(props, f"{side}PortRange", f"{side}PortRanges")
+    if not ports or "*" in ports:
+        return ((0, 65535),)
+    ranges = []
+    for port in ports:
+        low, _, high = port.partition("-")
+        ranges.append((int(low), int(high or low)))
+    return tuple(ranges)
+
+
+def _azure_scope(rule) -> tuple:
+    """(protocol, addresses and ports for each side) of an NSG rule."""
+    props = rule.get("properties", rule)
+    return (
+        str(props.get("protocol") or "*").lower(),
+        [
+            (_azure_addresses(props, side), _azure_ports(props, side))
+            for side in ("source", "destination")
+        ],
+    )
+
+
+def _azure_covers(earlier, later) -> bool:
+    """Whether every packet in the later scope is also in the earlier one."""
+    if earlier[0] not in ("*", later[0]):
+        return False
+    return all(
+        all(any(a <= lo and hi <= b for a, b in e_ports) for lo, hi in ports)
+        and e_addresses.covers(addresses)
+        for (e_addresses, e_ports), (addresses, ports) in zip(earlier[1], later[1])
+    )
 
 
 def _azure_list_or_single(props, single_key, multi_key):
@@ -606,31 +650,17 @@ def check_shadow_rules_azure(nsgs):
                 key=lambda r: int((r.get("properties", r)).get("priority", 999)),
             )
 
-            active = []  # (name, priority, src_any, port_any, proto, rule)
+            active = []  # (name, priority, scope, rule)
 
             for rule in sorted_rules:
                 props = rule.get("properties", rule)
                 name = rule.get("name", "unnamed")
                 priority = props.get("priority", "?")
-                src_any = _azure_src_any(props)
-                port_any = _azure_port_any(props)
-                proto = props.get("protocol", "*")
 
-                for (
-                    e_name,
-                    e_prio,
-                    e_src_any,
-                    e_port_any,
-                    e_proto,
-                    earlier_rule,
-                ) in active:
-                    proto_covered = e_proto in ("*", proto)
-                    # broad rule covers narrow if it is at least as permissive in every dimension
-                    if (
-                        (e_src_any or not src_any)
-                        and (e_port_any or not port_any)
-                        and proto_covered
-                    ):
+                scope = _azure_scope(rule)
+
+                for e_name, e_prio, e_scope, earlier_rule in active:
+                    if _azure_covers(e_scope, scope):
                         findings.append(
                             _f(
                                 "HIGH",
@@ -666,7 +696,7 @@ def check_shadow_rules_azure(nsgs):
                         )
                         break
 
-                active.append((name, priority, src_any, port_any, proto, rule))
+                active.append((name, priority, scope, rule))
 
     return findings
 
