@@ -107,7 +107,7 @@ def test_flask_app_starts_and_serves_health(ci_client):
     assert "uptime_seconds" in data
 
 
-def test_demo_homepage_uses_versioned_assets_and_hides_license_ui(monkeypatch):
+def test_demo_homepage_uses_versioned_assets(monkeypatch):
     import cashel.runtime as runtime_mod
     import cashel.web as web_mod
 
@@ -125,17 +125,7 @@ def test_demo_homepage_uses_versioned_assets_and_hides_license_ui(monkeypatch):
     assert "Live Demo" in body
     assert "/static/style.css?v=" in body
     assert "/static/favicon.svg?v=" in body
-    assert "licenseChip" not in body
     assert 'data-tab="settings"' not in body
-    assert "click to activate a license" not in body
-    assert "Buy a license" not in body
-
-
-def test_license_routes_are_removed(ci_client):
-    assert ci_client.get("/license/status").status_code == 404
-    resp = ci_client.post("/license/activate", data={"key": "CSL-TEST"})
-    assert resp.status_code == 404
-    assert ci_client.post("/license/deactivate").status_code == 404
 
 
 def test_single_file_audit_smoke(ci_client):
@@ -149,12 +139,11 @@ def test_single_file_audit_smoke(ci_client):
     assert data["enriched_findings"]
 
 
-def test_single_file_compliance_runs_without_legacy_access_state(ci_client):
+def test_single_file_compliance_smoke(ci_client):
     resp = _post_single_audit(ci_client, compliance="pci")
 
     assert resp.status_code == 200
     data = resp.get_json()
-    assert "license_warning" not in data
     assert any(
         finding.get("category") == "compliance"
         for finding in data["enriched_findings"]

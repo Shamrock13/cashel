@@ -54,8 +54,3 @@ Never commit:
 - webhook URLs or secrets
 - OIDC secrets
 - real firewall configs
-
-## Compliance Access
-
-Compliance checks are not gated by a license file or legacy access state. Do not
-configure or persist old `LICENSE_PATH` files for current deployments.
