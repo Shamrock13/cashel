@@ -24,6 +24,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
     )
     from ._vendor_helpers import read_config_text, resolve_vendor
     from .ssh_connector import connect_and_pull
+    from .advisories.assess import assess_config
     from .archive import save_audit
     from .activity_log import log_activity, ACTION_SSH_CONNECT
     from .audit_engine import (
@@ -155,6 +156,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
             summary,
             config_path=temp_path,
             tag=tag,
+            advisories=assess_config(vendor, read_config_text(temp_path)),
         )
         escalated = _dispatch_regression_event(
             previous,

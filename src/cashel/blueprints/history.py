@@ -13,7 +13,7 @@ from cashel.archive import (
     delete_entry,
     compare_entries,
 )
-from cashel.export import to_json, to_csv, to_sarif
+from cashel.export import advisories_to_csv, to_json, to_csv, to_sarif
 from cashel.activity_log import (
     list_activity,
     delete_activity_entry,
@@ -101,7 +101,8 @@ def archive_delete(entry_id):
 def archive_export(entry_id):
     """Export an archived audit as JSON, CSV, or SARIF.
 
-    Query param: fmt = json | csv | sarif  (default: json)
+    Query param: fmt = json | csv | sarif | advisories  (default: json).
+    ``advisories`` is a CSV of the published CVEs for the software version.
     """
     fmt = request.args.get("fmt", "json").lower()
     entry = get_entry(entry_id)
@@ -116,9 +117,14 @@ def archive_export(entry_id):
         content, mime, ext = to_csv(entry), "text/csv", "csv"
     elif fmt == "sarif":
         content, mime, ext = to_sarif(entry), "application/json", "sarif"
+    elif fmt == "advisories":
+        if not entry.get("advisories"):
+            return jsonify({"error": "This audit has no advisory result."}), 404
+        content, mime = advisories_to_csv(entry["advisories"]), "text/csv"
+        ext = "advisories.csv"
     else:
         return jsonify(
-            {"error": f"Unknown format '{fmt}'. Use json, csv, or sarif."}
+            {"error": f"Unknown format '{fmt}'. Use json, csv, sarif, or advisories."}
         ), 400
 
     return Response(

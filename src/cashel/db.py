@@ -185,6 +185,9 @@ def _ensure_audit_columns(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE audits ADD COLUMN provenance TEXT NOT NULL DEFAULT '{}'"
         )
+    if "advisories" not in columns:
+        # zlib-compressed JSON: the advisory result for this audit, or NULL
+        conn.execute("ALTER TABLE audits ADD COLUMN advisories BLOB")
 
 
 def _ensure_schedule_columns(conn: sqlite3.Connection) -> None:

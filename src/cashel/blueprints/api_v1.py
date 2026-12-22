@@ -10,6 +10,14 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 from cashel.extensions import limiter, csrf
+from cashel.advisories import store as advisory_store
+from cashel.advisories.assess import (
+    VersionError,
+    assess_config,
+    clean_entered,
+    recheck_entry,
+)
+from cashel.advisories.feeds import FeedError
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     extract_hostname,
@@ -21,6 +29,7 @@ from cashel._helpers import (
     _make_temp_path,
     _MAX_FILE_BYTES,
     MAX_FILE_LIMIT_MESSAGE,
+    _require_role,
 )
 from cashel.archive import save_audit, get_entry, list_archive
 from cashel.audit_engine import (
@@ -83,6 +92,11 @@ def api_audit():
         type: string
         required: false
         description: Optional label for grouping audits (e.g. device hostname).
+      - name: software_version
+        in: formData
+        type: string
+        required: false
+        description: "Full software release, for example 9.18(4)22. Used for the advisory check when the config does not state it."
     security:
       - ApiKeyHeader: []
     responses:
@@ -122,6 +136,9 @@ def api_audit():
                     type: string
                 detected_hostname:
                   type: string
+                advisories:
+                  type: object
+                  description: "Published CVEs for the software version (ASA, FTD, FortiGate and Palo Alto), or null. Never changes the score."
             error:
               type: string
       400:
@@ -164,6 +181,10 @@ def api_audit():
         vendor = resolve_vendor(vendor, content, upload.filename)
         if not vendor:
             return _api_err("Could not auto-detect vendor. Specify vendor explicitly.")
+        try:
+            version = clean_entered(vendor, request.form.get("software_version"))
+        except VersionError as exc:
+            return _api_err(str(exc))
 
         findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
 
@@ -175,6 +196,7 @@ def api_audit():
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, content, version)
         archive_id = None
         if archive_it:
             archive_id, _ = save_audit(
@@ -184,6 +206,7 @@ def api_audit():
                 summary,
                 config_path=temp_path,
                 tag=tag,
+                advisories=advisories,
             )
 
         return _api_ok(
@@ -194,6 +217,7 @@ def api_audit():
                 "findings": _findings_to_strings(findings),
                 "enriched_findings": findings,
                 "detected_hostname": extract_hostname(vendor, content),
+                "advisories": advisories,
             }
         )
     except Exception as e:
@@ -236,6 +260,59 @@ def api_audit_get(entry_id):
     if not entry:
         return _api_err("Audit not found.", 404)
     return _api_ok(entry)
+
+
+@api_bp.route("/audit/<entry_id>/advisories", methods=["POST"])
+@limiter.limit("30/minute")
+@_require_role("admin", "auditor")
+def api_audit_advisories(entry_id):
+    """Check an archived audit against the current advisory data.
+    ---
+    tags:
+      - Advisories
+    parameters:
+      - name: entry_id
+        in: path
+        type: string
+        required: true
+        description: Audit entry ID.
+      - name: software_version
+        in: formData
+        type: string
+        required: false
+        description: Full software release, when the config did not state it.
+    security:
+      - ApiKeyHeader: []
+    responses:
+      200:
+        description: "Advisory result. 'changes' lists what is new since the audit."
+      400:
+        description: The vendor is not covered or the version is not a full release.
+      404:
+        description: Audit entry not found.
+    """
+    entry = get_entry(entry_id)
+    if not entry:
+        return _api_err("Audit not found.", 404)
+    try:
+        return _api_ok(recheck_entry(entry, request.form.get("software_version")))
+    except (VersionError, FeedError) as exc:
+        return _api_err(str(exc))
+
+
+@api_bp.route("/advisories/status", methods=["GET"])
+def api_advisory_status():
+    """Show how old the advisory data is and whether the last refresh worked.
+    ---
+    tags:
+      - Advisories
+    security:
+      - ApiKeyHeader: []
+    responses:
+      200:
+        description: Advisory data status.
+    """
+    return _api_ok(advisory_store.status())
 
 
 @api_bp.route("/audit/<entry_id>/remediation-plan", methods=["GET"])

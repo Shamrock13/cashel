@@ -98,6 +98,10 @@ Cashel uses Flask-WTF CSRF protections for browser workflows and rate limiting o
 
 XML inputs use safe parsing patterns and CI checks prevent use of unsafe `xml.etree` imports under `src/cashel`. Keep using `defusedxml` for untrusted XML configs.
 
+## Advisory Downloads
+
+Cashel downloads public CVE and CISA data from `github.com`, `codeload.github.com` and `raw.githubusercontent.com`. It sends no config, version or device data. Set `CASHEL_ADVISORY_REFRESH=0` to turn this off. See [advisories.md](advisories.md).
+
 ## Webhooks and Syslog
 
 Outbound integrations can leak sensitive audit metadata. Webhook SSRF controls and allowlists reduce risk, but egress should also be controlled at the network layer.

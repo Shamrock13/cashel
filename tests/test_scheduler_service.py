@@ -355,6 +355,7 @@ def test_gunicorn_starts_one_scheduler_and_restarts_it(db, monkeypatch):
     for name in ("WEB_CONCURRENCY", "DEMO_MODE", "CASHEL_DEMO_MODE"):
         env.pop(name, None)
     env.pop("CASHEL_SKIP_SCHEDULER", None)
+    env["CASHEL_ADVISORY_REFRESH"] = "0"
     server = subprocess.Popen(
         [sys.executable, "-m", "gunicorn", "-c", "gunicorn.conf.py", "cashel.web:app"],
         cwd=ROOT,

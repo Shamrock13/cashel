@@ -260,6 +260,18 @@
                   </div>
                 </div>
 
+                {% if not demo_mode %}
+                <div class="field">
+                  <div>
+                    <div class="label">Software version <span class="opt-tag">optional</span></div>
+                    <div class="help">Used to look up published CVEs. Leave blank to read it from the config.</div>
+                  </div>
+                  <div class="ctrl">
+                    <input class="input" type="text" name="software_version" placeholder="9.18(4)22, 7.4.4, 11.1.4-h7&hellip;" autocomplete="off" maxlength="40" aria-label="Software version" />
+                  </div>
+                </div>
+                {% endif %}
+
                 <!-- Options as toggle pills -->
                 <div class="field">
                   <div>
@@ -318,6 +330,7 @@
               <div class="summary-grid" id="summaryGrid"></div>
               <div id="findingsList"></div>
               <div id="findingsPagination" class="findings-pagination hidden"></div>
+              <div id="advisoryCard" class="hidden"></div>
               <div class="actions-row">
                 <div class="report-row hidden" id="pdfRow">
                   <a id="pdfViewLink" class="btn-primary" href="#" target="_blank" rel="noopener">View Report</a>
@@ -761,6 +774,7 @@
         <div class="summary-grid" id="connSummaryGrid"></div>
         <div id="connFindingsList"></div>
         <div id="connFindingsPagination" class="findings-pagination hidden"></div>
+        <div id="connAdvisoryCard" class="hidden"></div>
         <div class="remediation-row hidden" id="connRemediationRow">
           <button id="connRemediationPlanBtn" class="btn-primary btn-remediation">View Remediation Plan</button>
         </div>
@@ -1193,6 +1207,13 @@
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8a6 6 0 1 1 12 0"/><path d="M5 8a3 3 0 1 1 6 0"/><circle cx="8" cy="8" r="1" fill="currentColor" stroke="none"/><line x1="8" y1="9" x2="8" y2="14.5"/><line x1="5.5" y1="14.5" x2="10.5" y2="14.5"/></svg>
             Webhooks
           </a>
+
+          {% if not demo_mode %}
+          <a data-pane="advisories" href="#">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l6.5 12h-13L8 2z"/><line x1="8" y1="6.5" x2="8" y2="10"/><circle cx="8" cy="12" r="0.5" fill="currentColor"/></svg>
+            Advisories
+          </a>
+          {% endif %}
         </nav>
         {% endif %}
 
@@ -1654,6 +1675,23 @@
             </div>
           </div>
 
+          {% if not demo_mode %}
+          <!-- Advisories pane -->
+          <div class="settings-pane" id="spane-advisories">
+            <h2>Advisories</h2>
+            <p class="section-desc">Cashel compares the software version of Cisco ASA, Cisco FTD, FortiGate and Palo Alto firewalls with published CVEs. The comparison happens on this server. Your configs and versions are never sent anywhere.</p>
+            <p id="advStatus" role="status">Loading&hellip;</p>
+            <div class="alert alert-error hidden" id="advStatusError" role="alert"></div>
+            <div class="adv-actions">
+              <button type="button" class="btn-primary" id="advRefreshBtn">Update now</button>
+              <label class="btn-outline" for="advImportFile">Import file</label>
+              <input type="file" id="advImportFile" accept=".gz" hidden />
+              <a class="btn-outline hidden" id="advExportBtn" href="/advisories/export" download>Export file</a>
+            </div>
+            <p class="section-desc">For a server without internet access, export the file from a server that has it and import it here.</p>
+          </div>
+          {% endif %}
+
           <!-- Webhooks pane -->
           <div class="settings-pane" id="spane-webhooks">
             <h2>Webhooks</h2>
@@ -1802,6 +1840,13 @@
 
   </div><!-- /.shell -->
 
+  <div class="modal-overlay hidden" id="advisoryModal" role="dialog" aria-modal="true" aria-label="Software advisories">
+    <div class="modal">
+      <button class="modal-close" id="advisoryModalClose" aria-label="Close">&times;</button>
+      <div id="advisoryModalBody"></div>
+    </div>
+  </div>
+  <script nonce="{{ g.csp_nonce }}" src="{{ static_asset('advisories.js') }}"></script>
   <script nonce="{{ g.csp_nonce }}">
   // ═══════════════════════════════════════════════════════════════ THEME ══
   const html = document.documentElement;
@@ -2637,6 +2682,11 @@
     document.getElementById("detectedVendorTag").classList.add("hidden");
   }
 
+  function showAdvisories(cardId, data) {
+    CashelAdvisories.render(document.getElementById(cardId), data.advisories, data.archive_id,
+      next => { data.advisories = next; });
+  }
+
   function renderResults(data) {
     document.getElementById("resultsSection").classList.remove("hidden");
 
@@ -2695,6 +2745,7 @@
     else { document.getElementById("archiveRow").classList.add("hidden"); }
 
     lastAuditData = data;
+    showAdvisories("advisoryCard", data);
     addRecentRun(data);
     document.getElementById("exportRow").classList.remove("hidden");
 
@@ -2741,6 +2792,7 @@
       summary:   lastAuditData.summary   || {},
       findings:  lastAuditData.enriched_findings || lastAuditData.findings || [],
     };
+    if (lastAuditData.advisories) payload.advisories = lastAuditData.advisories;
     _downloadBlob(JSON.stringify(payload, null, 2), _exportBasename() + "_cashel.json", "application/json");
   }
 
@@ -2811,6 +2863,7 @@
         results,
       }],
     };
+    if (lastAuditData.advisories) sarif.runs[0].properties = {advisories: lastAuditData.advisories};
     _downloadBlob(JSON.stringify(sarif, null, 2), _exportBasename() + "_cashel.sarif", "application/json");
   }
 
@@ -3055,6 +3108,7 @@
     connFindings = data.enriched_findings || (data.findings || []).map(f => ({ message: f, category: null, remediation: null }));
     connFindingPager.page = 1;
     renderConnectFindingsPage();
+    showAdvisories("connAdvisoryCard", data);
     const connArchiveRow = document.getElementById("connArchiveRow");
     if (data.archive_id) connArchiveRow.classList.remove("hidden");
     else connArchiveRow.classList.add("hidden");
@@ -3148,8 +3202,10 @@
           <span class="sev-chip high" title="High">${hi}</span>
           <span class="sev-chip med" title="Medium">${med}</span>
           <span class="sev-chip total" title="Total">${tot}</span>
+          ${CashelAdvisories.historyChip(e.advisories)}
         </div>
         <div class="history-actions">
+          ${["asa", "ftd", "fortinet", "paloalto"].includes(e.vendor) ? `<button class="btn-outline btn-sm" data-advisories="${escHtml(e.id)}">Advisories</button>` : ""}
           <button class="btn-outline btn-sm" data-rem-archive="${escHtml(e.id)}" title="View Remediation Plan">Remediation</button>
           <a class="btn-outline btn-sm" href="/archive/${escHtml(e.id)}/export?fmt=json"  download title="Download JSON">JSON</a>
           ${(userRole === 'admin' || userRole === 'auditor')
@@ -3232,6 +3288,12 @@
     if (deleteBtn) {
       await fetch("/archive/" + deleteBtn.dataset.delete, { method: "DELETE" });
       await loadHistory();
+      return;
+    }
+
+    const advBtn = e.target.closest("[data-advisories]");
+    if (advBtn) {
+      await CashelAdvisories.openArchived(advBtn.dataset.advisories);
       return;
     }
 
@@ -3802,6 +3864,7 @@
               <span class="sev-chip high" title="High">${s.high||0}H</span>
               <span class="sev-chip med" title="Medium">${s.medium||0}M</span>
               <span class="sev-chip total" title="Total">${s.total||0} Total</span>
+              ${CashelAdvisories.historyChip(r.advisories)}
             </div>
           </div>
           <div class="bulk-score-stack">
@@ -4206,6 +4269,7 @@
     if (id === 'webhooks') {
       loadWebhooks();
     }
+    if (id === 'advisories') CashelAdvisories.loadStatus();
   }
 
   document.querySelectorAll(".settings-nav a[data-pane]").forEach(link => {

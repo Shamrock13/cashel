@@ -10,6 +10,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request, send_file
 
 from cashel.extensions import limiter
+from cashel.advisories.assess import VersionError, assess_config, clean_entered
 from cashel._vendor_helpers import (
     ALL_VENDORS,
     VENDOR_DISPLAY,
@@ -533,6 +534,12 @@ def run_audit():
             {"error": "Could not determine vendor. Please select one manually."}
         ), 400
 
+    try:
+        entered_version = clean_entered(vendor, request.form.get("software_version"))
+    except VersionError as exc:
+        os.remove(temp_path)
+        return jsonify({"error": str(exc)}), 400
+
     detected_hostname = extract_hostname(vendor, content)
 
     is_valid, validation_msg = validate_vendor_format(content, upload.filename, vendor)
@@ -555,6 +562,7 @@ def run_audit():
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, content, entered_version)
 
         report_filename = None
         report_warning = None
@@ -569,6 +577,7 @@ def run_audit():
                     compliance,
                     output_path=report_path,
                     summary=summary,
+                    advisories=advisories,
                 )
                 write_report_sidecar(
                     report_path,
@@ -577,6 +586,7 @@ def run_audit():
                     vendor=vendor,
                     compliance=compliance,
                     summary=summary,
+                    advisories=advisories,
                 )
                 report_filename = report_name
             except Exception as exc:
@@ -593,6 +603,7 @@ def run_audit():
                 summary,
                 config_path=temp_path,
                 tag=tag,
+                advisories=advisories,
             )
 
         # Activity log — skipped in demo mode
@@ -619,6 +630,7 @@ def run_audit():
                 "detected_vendor": vendor,
                 "detected_hostname": detected_hostname,
                 "archive_id": archive_id,
+                "advisories": advisories,
             }
         )
 
@@ -811,6 +823,7 @@ def live_connect():
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
+        advisories = assess_config(vendor, read_config_text(temp_path))
 
         # Save successful SSH audits to Audit History (store plain strings)
         archive_id, _ = save_audit(
@@ -820,6 +833,7 @@ def live_connect():
             summary,
             config_path=temp_path,
             tag=tag,
+            advisories=advisories,
         )
 
         # Log successful activity
@@ -844,6 +858,7 @@ def live_connect():
                 "detected_vendor": vendor,
                 "host": host,
                 "archive_id": archive_id,
+                "advisories": advisories,
             }
         )
 
@@ -954,6 +969,7 @@ def bulk_audit():
 
             findings = _sort_findings(findings)
             summary = _build_summary(findings)
+            advisories = assess_config(vendor, content)
 
             archive_id = None
             if archive_it:
@@ -967,6 +983,7 @@ def bulk_audit():
                     summary,
                     config_path=temp_path,
                     tag=tag,
+                    advisories=advisories,
                 )
 
             log_activity(
@@ -990,6 +1007,7 @@ def bulk_audit():
                     "enriched_findings": findings,
                     "summary": summary,
                     "archive_id": archive_id,
+                    "advisories": advisories,
                 }
             )
 
