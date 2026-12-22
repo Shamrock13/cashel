@@ -11,6 +11,8 @@ import gzip
 import hashlib
 import json
 import re
+import socket
+import ssl
 import tarfile
 import textwrap
 import urllib.error
@@ -19,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .errors import FeedError
 from .versions import PRODUCTS
 
 CVE_REPOSITORY = "https://github.com/CVEProject/cvelistV5"
@@ -36,10 +39,6 @@ _CVE_ID = re.compile(r"CVE-(\d{4})-(\d{4,})")
 _MAX_FILE = 200 * 1024 * 1024
 _MAX_RECORD = 20 * 1024 * 1024
 _MIN_RECORDS = 100_000  # the full list has more than 450,000
-
-
-class FeedError(RuntimeError):
-    """A feed could not be downloaded, or did not look like the real one."""
 
 
 def now() -> str:
@@ -61,6 +60,22 @@ class _OfficialRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _reason(exc: Exception) -> str:
+    """Say why a download failed. The full error is in the log."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"the server answered with HTTP {exc.code}"
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLError):
+        return "the secure connection was not accepted"
+    if isinstance(cause, socket.gaierror):
+        return "the host name could not be looked up"
+    if isinstance(cause, TimeoutError):
+        return "the connection timed out"
+    if isinstance(cause, ConnectionRefusedError):
+        return "the connection was refused"
+    return "the connection failed or was cut off"
+
+
 def _open(url: str, timeout: int = 60):
     _check_url(url)
     request = urllib.request.Request(
@@ -70,7 +85,7 @@ def _open(url: str, timeout: int = 60):
     try:
         return opener.open(request, timeout=timeout)
     except (OSError, urllib.error.URLError) as exc:
-        raise FeedError(f"Could not download {url}: {exc}") from exc
+        raise FeedError(f"Could not download {url}: {_reason(exc)}") from exc
 
 
 def _get(url: str, limit: int = _MAX_FILE) -> bytes:
@@ -80,7 +95,7 @@ def _get(url: str, limit: int = _MAX_FILE) -> bytes:
             stream = gzip.GzipFile(fileobj=response) if packed else response
             data = stream.read(limit + 1)
     except (OSError, EOFError) as exc:
-        raise FeedError(f"Could not download {url}: {exc}") from exc
+        raise FeedError(f"Could not download {url}: {_reason(exc)}") from exc
     if len(data) > limit:
         raise FeedError(f"{url} is larger than expected")
     return data
@@ -167,7 +182,7 @@ def read_record(cve: str, raw: bytes, retrieved_at: str) -> tuple[bool, dict | N
             )
         }
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise FeedError(f"{cve} is not a valid CVE record: {exc}") from exc
+        raise FeedError(f"{cve} is not a valid CVE record") from exc
     if not products:
         return watched, None
     severity, score = _severity(cna, data["containers"].get("adp", []))
@@ -231,7 +246,7 @@ def fetch_all_records() -> tuple[dict, list[str], str]:
             while unpacked.read(1 << 20):
                 pass
     except (OSError, EOFError, tarfile.TarError) as exc:
-        raise FeedError(f"The CVE list download failed: {exc}") from exc
+        raise FeedError(f"The CVE list download failed: {_reason(exc)}") from exc
     if seen < _MIN_RECORDS:
         raise FeedError(f"The CVE list has only {seen} records, so it is incomplete")
     return records, watched, as_of
@@ -304,4 +319,4 @@ def fetch_kev() -> dict:
             "entries": entries,
         }
     except (ValueError, KeyError, TypeError) as exc:
-        raise FeedError(f"The CISA catalog failed its checks: {exc}") from exc
+        raise FeedError("The CISA catalog failed its checks") from exc

@@ -6,6 +6,7 @@ import logging
 import re
 
 from . import store
+from .errors import FeedError, VersionError
 from .feeds import now
 from .matching import (
     AFFECTED,
@@ -22,10 +23,6 @@ logger = logging.getLogger(__name__)
 
 _SEVERITIES = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
 _OUTCOMES = {AFFECTED: 1, NEEDS_VERIFICATION: 0}
-
-
-class VersionError(ValueError):
-    """The typed version is not a full release number."""
 
 
 def clean_version(product: str, text: str) -> str:
@@ -193,6 +190,7 @@ def assess_config(vendor: str, content: str, entered: str | None = None) -> dict
         return assess(vendor, observed, entered, features, note)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Advisory check failed")
+        reason = exc.message if isinstance(exc, FeedError) else "See the server log."
         return {
             "product": vendor,
             "product_label": PRODUCTS[vendor].label,
@@ -200,7 +198,7 @@ def assess_config(vendor: str, content: str, entered: str | None = None) -> dict
             "observed_version": observed,
             "features": features,
             "status": "no_data",
-            "note": f"The advisory data could not be read: {exc}",
+            "note": f"The advisory data could not be read. {reason}",
         }
 
 
