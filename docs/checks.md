@@ -1,6 +1,6 @@
-# Cashel — Vendor-Specific Checks (Free)
+# Cashel — Vendor-Specific Checks
 
-The following checks are included in the free open-source tier. Each finding includes a plain-English remediation recommendation.
+Each finding includes a plain-English remediation recommendation.
 
 | Check | Severity | Vendors |
 |---|---|---|

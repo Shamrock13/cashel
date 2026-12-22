@@ -353,10 +353,8 @@ Use the `X-API-Key` header for API-key authentication. The legacy
 application logs, browser history, proxy logs, monitoring systems, and referrer
 headers.
 
-`CASHEL_ALLOW_QUERY_API_KEY` defaults to `true` for backward compatibility. Set
-`CASHEL_ALLOW_QUERY_API_KEY=false` to reject query-string API keys while keeping
-`X-API-Key` authentication enabled. False values include `false`, `0`, `no`, and
-`off`.
+Query-string keys are rejected by default. Set `CASHEL_ALLOW_QUERY_API_KEY=true`
+only while you move an old client to the header.
 
 ---
 
@@ -364,7 +362,7 @@ headers.
 
 - [ ] `CASHEL_SECRET` is set and not the default
 - [ ] `CASHEL_PUBLIC_API_DOCS` is unset or `false` unless public API docs are intentional
-- [ ] `CASHEL_ALLOW_QUERY_API_KEY=false` after clients have migrated to `X-API-Key`
+- [ ] `CASHEL_ALLOW_QUERY_API_KEY` is unset, and clients use `X-API-Key`
 - [ ] `CASHEL_KEY_FILE` points to a persistent, backed-up location
 - [ ] `CASHEL_SECURE_COOKIES=true` when behind HTTPS
 - [ ] TLS 1.2+ only on the proxy (TLS 1.3 preferred)

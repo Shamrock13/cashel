@@ -336,7 +336,7 @@ python3 -m pytest tests/ -q
 git diff --check
 ```
 
-Current version in `pyproject.toml`: **2.0.0**.
+The version number is set in `src/cashel/__init__.py`.
 
 ---
 

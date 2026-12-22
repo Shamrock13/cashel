@@ -8,8 +8,10 @@ import csv
 import io
 import json
 
+from . import __version__
+
 TOOL_NAME = "Cashel"
-TOOL_VERSION = "2.1.0"
+TOOL_VERSION = __version__
 TOOL_INFO_URI = "https://github.com/Shamrock13/cashel"
 
 
