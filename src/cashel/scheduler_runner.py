@@ -22,7 +22,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
         get_schedule,
         record_run,
     )
-    from ._vendor_helpers import read_config_text, resolve_vendor
+    from ._vendor_helpers import resolve_vendor
     from .ssh_connector import connect_and_pull
     from .advisories.assess import assess_config
     from .archive import save_audit
@@ -60,10 +60,52 @@ def _run_scheduled_audit(schedule_id: str, run=None):
         d.strip() for d in settings.get("webhook_allowlist", "").split(",") if d.strip()
     ]
 
+    def report_failure(error: str) -> None:
+        # The worker that took this run over reports its own result.
+        if run is not None and not run.renew():
+            logger.warning(
+                "Schedule %s was taken over; not reporting: %s", schedule_id, error
+            )
+            return
+        record_run(schedule_id, "error", error)
+        log_activity(
+            ACTION_SSH_CONNECT,
+            label,
+            vendor=vendor,
+            success=False,
+            error=error,
+            details={"host": host, "scheduled": True},
+        )
+        if schedule.get("notify_on_error"):
+            send_slack(
+                schedule.get("notify_slack_webhook", ""),
+                schedule,
+                {},
+                [],
+                error=error,
+                extra_webhook_domains=_extra_domains,
+            )
+            send_teams(
+                schedule.get("notify_teams_webhook", ""),
+                schedule,
+                {},
+                [],
+                error=error,
+                extra_webhook_domains=_extra_domains,
+            )
+            send_email(
+                schedule.get("notify_email", ""),
+                schedule,
+                {},
+                [],
+                settings,
+                error=error,
+            )
+
     # ── SSH pull ──────────────────────────────────────────────────────────────
     temp_path = None
     try:
-        temp_path, _ = connect_and_pull(
+        temp_path, content = connect_and_pull(
             vendor,
             host,
             port,
@@ -76,50 +118,17 @@ def _run_scheduled_audit(schedule_id: str, run=None):
             max_seconds=600,
         )
         if schedule["vendor"] == "cisco":
-            vendor = resolve_vendor("cisco", read_config_text(temp_path), "") or "asa"
+            vendor = resolve_vendor("cisco", content, "") or "asa"
             label = f"{vendor.upper()}@{host}"
     except Exception as e:
-        record_run(schedule_id, "error", str(e))
-        log_activity(
-            ACTION_SSH_CONNECT,
-            label,
-            vendor=vendor,
-            success=False,
-            error=str(e),
-            details={"host": host, "scheduled": True},
-        )
-        if schedule.get("notify_on_error"):
-            send_slack(
-                schedule.get("notify_slack_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=str(e),
-                extra_webhook_domains=_extra_domains,
-            )
-            send_teams(
-                schedule.get("notify_teams_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=str(e),
-                extra_webhook_domains=_extra_domains,
-            )
-            send_email(
-                schedule.get("notify_email", ""),
-                schedule,
-                {},
-                [],
-                settings,
-                error=str(e),
-            )
+        report_failure(str(e))
         return
 
     tag = schedule.get("tag") or label
 
     # ── Audit + compliance ────────────────────────────────────────────────────
     try:
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance:
             raw = run_compliance_checks(
@@ -156,7 +165,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
             summary,
             config_path=temp_path,
             tag=tag,
-            advisories=assess_config(vendor, read_config_text(temp_path)),
+            advisories=assess_config(vendor, content),
         )
         escalated = _dispatch_regression_event(
             previous,
@@ -217,40 +226,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
             )
 
     except Exception as e:
-        record_run(schedule_id, "error", str(e))
-        log_activity(
-            ACTION_SSH_CONNECT,
-            label,
-            vendor=vendor,
-            success=False,
-            error=str(e),
-            details={"host": host, "scheduled": True},
-        )
-        if schedule.get("notify_on_error"):
-            send_slack(
-                schedule.get("notify_slack_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=str(e),
-                extra_webhook_domains=_extra_domains,
-            )
-            send_teams(
-                schedule.get("notify_teams_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=str(e),
-                extra_webhook_domains=_extra_domains,
-            )
-            send_email(
-                schedule.get("notify_email", ""),
-                schedule,
-                {},
-                [],
-                settings,
-                error=str(e),
-            )
+        report_failure(str(e))
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)

@@ -4,6 +4,7 @@ Extracts the vendor-dispatch logic and finding helpers so they can be
 imported without creating circular dependencies.
 """
 
+from ._vendor_helpers import read_config_text
 from .cisco_config import CiscoConfig
 
 from .asa_exposure import (
@@ -927,8 +928,10 @@ def _audit_asa(filepath):
 # ── Vendor dispatch ────────────────────────────────────────────────────────────
 
 
-def run_vendor_audit(vendor: str, temp_path: str):
+def run_vendor_audit(vendor: str, temp_path: str, content: str | None = None):
     """Audit a config and flag any read that was not complete.
+
+    Pass *content* when the caller has already read the file.
 
     Returns (findings, parse_obj_or_None, extra_data_or_None).
     """
@@ -936,8 +939,9 @@ def run_vendor_audit(vendor: str, temp_path: str):
 
     findings, parse, extra_data = _dispatch_vendor_audit(vendor, temp_path)
     if not audit_problems(findings):
-        with open(temp_path, encoding="utf-8", errors="replace") as fh:
-            problems = other_read_problems(vendor, fh.read(), extra_data)
+        if content is None:
+            content = read_config_text(temp_path)
+        problems = other_read_problems(vendor, content, extra_data)
         findings = incomplete_findings(problems, vendor) + findings
     return findings, parse, extra_data
 

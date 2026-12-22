@@ -198,6 +198,86 @@ def test_a_read_that_never_finishes_is_an_error(tmp_path):
     assert list(tmp_path.glob("cashel_live_*")) == []
 
 
+def _flood(_, channel):
+    """Send output without a break, and never a prompt."""
+    while True:
+        channel.sendall(ACL + "\r\n")
+
+
+def test_output_that_never_stops_ends_at_the_deadline(tmp_path):
+    device = Device("fw# ", {"show running-config": _flood})
+    started = time.monotonic()
+    with pytest.raises(DeviceReadError, match="after 2 seconds"):
+        pull(device, "asa", tmp_path, max_seconds=2)
+    assert time.monotonic() - started < 4
+    assert list(tmp_path.glob("cashel_live_*")) == []
+
+
+def test_output_has_a_size_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(ssh_shell, "MAX_BYTES", 1024 * 1024)
+    device = Device("fw# ", {"show running-config": _flood})
+    with pytest.raises(DeviceReadError, match="more than 1 MB"):
+        pull(device, "asa", tmp_path)
+
+
+class _Endless:
+    """A channel that has more output every time it is asked."""
+
+    closed = False
+    channel = property(lambda self: self)
+
+    def exec_command(self, *_, **__):
+        return None, self, None
+
+    def recv_ready(self):
+        return True
+
+    def recv(self, _size):
+        time.sleep(0.01)
+        return b"access-list OUT permit tcp any any\r\n" * 100
+
+
+def test_the_deadline_holds_when_data_is_always_waiting():
+    with pytest.raises(DeviceReadError, match="after 0.2 seconds"):
+        ssh_shell.DeviceShell(_Endless(), 5, 0.2)
+
+
+def test_host_commands_have_the_same_limits(monkeypatch):
+    args = (_Endless(), "iptables-save", 5)
+    with pytest.raises(DeviceReadError, match="after 0.2 seconds"):
+        ssh_connector._exec(*args, 0.2, "failed")
+    monkeypatch.setattr(ssh_shell, "MAX_BYTES", 10_000)
+    with pytest.raises(DeviceReadError, match="more than"):
+        ssh_connector._exec(*args, 60, "failed")
+
+
+def test_many_pages_are_read_once_each(tmp_path, monkeypatch):
+    """The work must grow with the config, not with pages times config."""
+    pages = 300
+    lines = [f"    edit {n}\r\n" + "x" * 400 for n in range(pages)]
+
+    def paged(_, channel):
+        for line in lines:
+            channel.sendall(line + "\r\n--More-- ")
+            assert channel.recv(1) == b" "
+            channel.sendall("\r         \r")
+        channel.sendall("end")
+
+    handled = []
+
+    class Counter:
+        def sub(self, new, text):
+            handled.append(len(text))
+            return ansi.sub(new, text)
+
+    ansi = ssh_shell._ANSI_RE
+    monkeypatch.setattr(ssh_shell, "_ANSI_RE", Counter())
+    device = Device("FGT-1 # ", {"show": paged})
+    text = pull(device, "fortinet", tmp_path, timeout=20)
+    assert text.count("    edit ") == pages and "More" not in text
+    assert sum(handled) < 20 * sum(map(len, lines))
+
+
 def test_a_dropped_session_is_an_error(tmp_path):
     def drop(_, channel):
         channel.sendall(ACL)

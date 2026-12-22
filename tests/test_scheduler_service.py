@@ -235,6 +235,51 @@ def test_a_stalled_owner_does_not_save_after_losing_its_run(pulls):
     assert len(pulls["slack"]) == 1
 
 
+@pytest.mark.parametrize("stage", ["pull", "audit"])
+def test_a_replaced_worker_does_not_report_its_failure(pulls, monkeypatch, stage):
+    """The worker that took over succeeded, so a late failure says nothing."""
+    import cashel.audit_engine as engine
+
+    schedule_id = make(
+        notify_on_error=True, notify_on_finding=False, notify_on_critical=False
+    )
+    stalled, survivor = Scheduler(), Scheduler()
+    audit = engine.run_vendor_audit
+
+    def take_over_then_fail(*_):
+        pulls["hook"] = lambda: None
+        monkeypatch.setattr(engine, "run_vendor_audit", audit)
+        _expire_leases()
+        survivor.tick(NOON)
+        survivor.wait()
+        raise RuntimeError("late failure")
+
+    if stage == "pull":
+        pulls["hook"] = take_over_then_fail
+    else:
+        monkeypatch.setattr(engine, "run_vendor_audit", take_over_then_fail)
+    stalled.tick(NOON)
+    stalled.wait()
+    schedule = schedule_store.get_schedule(schedule_id)
+    assert len(pulls["ssh"]) == 2
+    assert (schedule["last_status"], schedule["last_error"] or "") == ("ok", "")
+    assert archived() == 1
+    assert pulls["slack"] == []
+
+
+def test_a_failure_is_still_reported_by_the_worker_that_owns_the_run(pulls):
+    def fail():
+        raise RuntimeError("no route to host")
+
+    pulls["hook"] = fail
+    schedule_id = make(notify_on_error=True)
+    scheduler = Scheduler()
+    scheduler.tick(NOON)
+    scheduler.wait()
+    assert "no route" in schedule_store.get_schedule(schedule_id)["last_error"]
+    assert len(pulls["slack"]) == 1
+
+
 # ── Cisco schedules and escalation alerts ─────────────────────────────────────
 
 

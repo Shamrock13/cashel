@@ -49,3 +49,5 @@ Inactive or disabled rules are not reported as live exposure. Negated addresses 
 Cashel gives no score when it could not read the whole config. The summary has `"status": "incomplete"`, `"score": null`, and the reasons in `incomplete_reasons`. Causes include a parse error, a capture that stops early, pager breaks such as `<--- More --->`, unreadable access-list lines, and a file with no firewall rules section.
 
 An incomplete audit always fails `cashel gate`. A scheduled audit that is incomplete is recorded as an error and is not saved as the next baseline.
+
+For nftables, audit the text from `nft list ruleset`. The JSON export (`nft -j list ruleset`) is only checked for default policies, so it is marked incomplete and gets no score.

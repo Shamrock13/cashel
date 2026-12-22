@@ -552,7 +552,7 @@ def run_audit():
         ), 400
 
     try:
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
             raw = run_compliance_checks(
@@ -780,7 +780,7 @@ def live_connect():
 
     try:
         _settings = get_settings()
-        temp_path, _ = connect_and_pull(
+        temp_path, content = connect_and_pull(
             vendor,
             host,
             port,
@@ -794,7 +794,7 @@ def live_connect():
             enable_password=request.form.get("enable_password", ""),
         )
         if any_cisco:
-            vendor = resolve_vendor("cisco", read_config_text(temp_path), "") or "asa"
+            vendor = resolve_vendor("cisco", content, "") or "asa"
             label = f"{vendor.upper()}@{host}"
     except Exception as e:
         log_activity(
@@ -811,7 +811,7 @@ def live_connect():
             os.remove(pem_key_path)
 
     try:
-        findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+        findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
         if compliance and vendor not in ("aws", "azure", "gcp", "iptables", "nftables"):
             raw = run_compliance_checks(
@@ -821,7 +821,7 @@ def live_connect():
 
         findings = _sort_findings(findings)
         summary = _build_summary(findings)
-        advisories = assess_config(vendor, read_config_text(temp_path))
+        advisories = assess_config(vendor, content)
 
         # Save successful SSH audits to Audit History (store plain strings)
         archive_id, _ = save_audit(
@@ -950,7 +950,7 @@ def bulk_audit():
                 results.append(result_entry)
                 continue
 
-            findings, parse, extra_data = run_vendor_audit(vendor, temp_path)
+            findings, parse, extra_data = run_vendor_audit(vendor, temp_path, content)
 
             if compliance and vendor not in (
                 "aws",

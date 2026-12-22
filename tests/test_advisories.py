@@ -232,6 +232,73 @@ def test_panos_hotfix_covers_only_its_own_maintenance_release(release, expected)
     assert status("paloalto", release, entry, defaultStatus="unaffected") == expected
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"version": "11.1.0", "lessThanOrEqual": "11.1.6-h3"},
+        {"version": "11.1.0 through 11.1.6-h3"},
+        {"version": "11.1.6-h3 and earlier"},
+        {"version": "unspecified", "lessThanOrEqual": "11.1.6-h3"},
+    ],
+)
+def test_panos_inclusive_end_is_affected(entry):
+    entry = {"status": "affected", **entry}
+    for release in ("11.1.5", "11.1.5-h9", "11.1.6", "11.1.6-h2", "11.1.6-h3"):
+        assert status("paloalto", release, entry) == "affected", release
+    for release in ("11.1.6-h4", "11.1.7"):
+        assert status("paloalto", release, entry) == "unaffected", release
+
+
+def test_panos_exclusive_end_is_fixed():
+    entry = below("11.1.0", "11.1.6-h3")
+    assert status("paloalto", "11.1.6-h2", entry) == "affected"
+    assert status("paloalto", "11.1.6-h3", entry) == "unaffected"
+
+
+def test_panos_inclusive_end_of_an_unaffected_range():
+    entry = {
+        "status": "unaffected",
+        "version": "11.1.0",
+        "lessThanOrEqual": "11.1.6-h3",
+    }
+    block = {"defaultStatus": "affected"}
+    assert status("paloalto", "11.1.6-h3", entry, **block) == "unaffected"
+    assert status("paloalto", "11.1.6-h4", entry, **block) == "affected"
+
+
+def test_several_inclusive_limits_are_not_guessed():
+    entry = {
+        "status": "affected",
+        "version": "11.1.0",
+        "lessThanOrEqual": "11.1.6-h3, 11.1.4-h33",
+    }
+    assert status("paloalto", "11.1.4-h34", entry) == "unknown"
+
+
+@pytest.mark.parametrize(
+    "release, expected",
+    [
+        ("7.2.7", "affected"),
+        ("7.2.8", "unaffected"),
+        ("7.2.9", "unaffected"),
+        ("7.4.1", "affected"),  # a 7.2 fix does not clear 7.4
+        ("7.4.4", "unaffected"),
+        ("7.4.6", "affected"),  # the flaw came back
+    ],
+)
+def test_fortios_status_changes_inside_a_range(release, expected):
+    entry = below(
+        "7.2.0",
+        "7.4.9",
+        changes=[
+            {"at": "7.4.6", "status": "affected"},
+            {"at": "7.2.8", "status": "unaffected"},
+            {"at": "7.4.4", "status": "unaffected"},
+        ],
+    )
+    assert status("fortinet", release, entry) == expected
+
+
 def test_range_ends():
     before = below("7.4.0", "7.4.3")
     through = {"status": "affected", "version": "7.4.0", "lessThanOrEqual": "7.4.2"}
@@ -334,6 +401,53 @@ def test_daily_refresh_fetches_only_what_changed(data):
         "CVE-2024-1006"
     }
     assert after["digest"] != before["digest"]
+
+
+def test_kept_records_from_other_authorities_are_followed(data):
+    """A record from, say, a CERT is revised, withdrawn and published again."""
+    other = cve(1007, ASA_NAME, exact("9.16.4.57"))
+    other["cveMetadata"]["assignerShortName"] = "certcc"
+    cve_id = "CVE-2024-1007"
+
+    def publish(day, kind="updated"):
+        data["records"] = [other]
+        batch = {"fetchTime": data["stamp"](-day), "new": [], "updated": []}
+        batch[kind] = [{"cveId": cve_id}]
+        data["log"].insert(0, batch)
+        assert store.refresh()
+        return store.load()["records"].get(cve_id)
+
+    assert publish(0.01, "new")
+    other["containers"]["cna"]["title"] = "Revised"
+    assert publish(0.02)["title"] == "Revised"
+    other["cveMetadata"]["state"] = "REJECTED"
+    assert publish(0.03) is None
+    other["cveMetadata"]["state"] = "PUBLISHED"
+    assert publish(0.04)["title"] == "Revised"
+    assert feeds.CVE_ARCHIVE_URL not in data["gets"][-8:]
+
+
+def test_full_list_also_follows_kept_records(data, monkeypatch):
+    monkeypatch.setattr(store, "FULL_DOWNLOAD_DAYS", 0)
+    other = cve(1007, ASA_NAME, exact("9.16.4.57"))
+    other["cveMetadata"]["assignerShortName"] = "certcc"
+    data["records"] = [*RECORDS, other]
+    store.refresh()
+    assert "CVE-2024-1007" in store.load()["watched"]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_an_older_cve_list_is_refused(data, monkeypatch, full):
+    if full:
+        monkeypatch.setattr(store, "FULL_DOWNLOAD_DAYS", 0)
+    good = store.load()
+    for batch in data["log"]:
+        batch["fetchTime"] = "2020" + batch["fetchTime"][4:]
+    data["log"][-1]["fetchTime"] = "2019-01-01T00:00:00.000Z"
+    with pytest.raises(FeedError, match="CVE list went back"):
+        store.refresh()
+    assert store.load()["digest"] == good["digest"]
+    assert "went back" in store.status()["last_error"]
 
 
 @pytest.mark.parametrize(

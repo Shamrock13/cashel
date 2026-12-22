@@ -146,23 +146,28 @@ def days_since(stamp: str) -> float:
     return (datetime.now(timezone.utc) - then).total_seconds() / 86400
 
 
-def _check_order(new_kev: dict, current: dict | None) -> None:
-    if current and new_kev["released"] < current["kev"]["released"]:
-        raise FeedError(
-            f"The CISA catalog went back from {current['kev']['version']} "
-            f"to {new_kev['version']}"
-        )
+def _check_not_older(source: str, new: str, current: str) -> None:
+    """Refuse data from before what is already here."""
+    if new < current:
+        raise FeedError(f"{source} went back from {current} to {new}")
 
 
 def _download(current: dict | None) -> dict:
     kev = feeds.fetch_kev()
-    _check_order(kev, current)
+    if current:
+        _check_not_older(
+            "The CISA catalog", kev["released"], current["kev"]["released"]
+        )
     checked_at = feeds.now()
+    # Some kept records come from other authorities. Follow those as well, also
+    # after a withdrawal, or a revision would be missed until the next full list.
+    watched = {*current["watched"], *current["records"]} if current else set()
     changes = None
     if current and days_since(current["full_download_at"]) < FULL_DOWNLOAD_DAYS:
-        changes = feeds.fetch_changes(current["cve_as_of"], set(current["watched"]))
+        changes = feeds.fetch_changes(current["cve_as_of"], watched)
     if current is None or changes is None:
-        records, watched, as_of = feeds.fetch_all_records()
+        records, vendor_ids, as_of = feeds.fetch_all_records()
+        watched |= {*vendor_ids, *records}
         if current and len(records) < len(current["records"]) * 0.9:
             raise FeedError(
                 f"The new CVE list has {len(records)} firewall records, down from "
@@ -171,16 +176,17 @@ def _download(current: dict | None) -> dict:
         full_download_at = checked_at
     else:
         updates, as_of = changes
-        records, ids = dict(current["records"]), set(current["watched"])
+        records = dict(current["records"])
         for cve, (is_watched, record) in updates.items():
-            if is_watched:
-                ids.add(cve)
+            if is_watched or record:
+                watched.add(cve)
             if record:
                 records[cve] = record
             else:
                 records.pop(cve, None)
-        watched = list(ids)
         full_download_at = current["full_download_at"]
+    if current:
+        _check_not_older("The CVE list", as_of, current["cve_as_of"])
     return {
         "cve_source": feeds.CVE_REPOSITORY,
         "cve_as_of": as_of,
@@ -258,7 +264,10 @@ def import_file(data: bytes) -> dict:
     snapshot = _read(data)
     with _lock(wait=True):
         current = load()
-        if current and snapshot["checked_at"] < current["checked_at"]:
+        if current and (
+            snapshot["checked_at"] < current["checked_at"]
+            or snapshot["cve_as_of"] < current["cve_as_of"]
+        ):
             raise FeedError("This file is older than the advisory data already here.")
         _replace(snapshot_path(), data)
     return snapshot
