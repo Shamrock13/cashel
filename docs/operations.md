@@ -27,6 +27,8 @@ Back up together:
 - `CASHEL_KEY_FILE`
 - Reports/evidence bundles if they are compliance records
 
+See [Persistent Volumes](deployment.md#persistent-volumes) for the commands. A plain `cp` of a running database can miss recent changes.
+
 Test restore regularly. A restored database without the matching key file may not be able to decrypt stored scheduled credentials.
 
 ## Upgrades

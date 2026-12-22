@@ -1,8 +1,11 @@
 """Rules must be judged by what they match, not by how they are spelled."""
 
+import ipaddress
 import json
 import os
+import random
 import sys
+import time
 
 import pytest
 
@@ -17,6 +20,7 @@ from cashel.gate import evaluate_gate  # noqa: E402
 from cashel.main import app  # noqa: E402
 from cashel.models.rules import (  # noqa: E402
     AddressScope,
+    ScopeIndex,
     ServiceScope,
     parse_port_list,
     port_operator_ranges,
@@ -467,3 +471,59 @@ def test_gate_refuses_an_incomplete_baseline(tmp_path):
     with pytest.raises(SystemExit) as exc:
         app(["gate", "-f", str(good), "-b", str(bad), "-v", "asa"])
     assert exc.value.code == 2
+
+
+# ── Large policies ───────────────────────────────────────────────────────────
+
+
+def _random_scope(rng):
+    """Small numbers, so that scopes often overlap or cover each other."""
+
+    def pick():
+        kind = rng.randrange(8)
+        if kind == 0:
+            return rng.choice([AddressScope.any(), AddressScope.any4()])
+        if kind == 1:
+            return AddressScope.unknown(rng.choice("abc"))
+        base = rng.choice(["10.0.0.0", "2001:db8::"])
+        lo = int(ipaddress.ip_address(base)) + rng.randrange(40)
+        ends = [str(ipaddress.ip_address(n)) for n in (lo, lo + rng.randrange(20))]
+        return AddressScope.range(*ends)
+
+    scope = AddressScope.union(pick() for _ in range(rng.randrange(4)))
+    return scope.negate() if rng.random() < 0.1 else scope
+
+
+def test_scope_index_misses_no_covering_scope():
+    rng = random.Random(1)
+    index, scopes = ScopeIndex(), []
+    covered = 0
+    for position in range(600):
+        scope = _random_scope(rng)
+        expected = {i for i, other in enumerate(scopes) if other.covers(scope)}
+        found = index.candidates(scope)
+        if found is not None:
+            assert expected <= {i for positions in found for i in positions}
+            covered += bool(expected)
+        index.add(position, scope)
+        scopes.append(scope)
+    assert covered > 100
+
+
+def test_a_policy_with_thousands_of_rules_is_audited_quickly(tmp_path):
+    """Comparing every pair took a minute for this many policies."""
+    policies = "".join(
+        f"    edit {n}\n        set srcintf lan\n        set dstintf wan1\n"
+        f"        set srcaddr h{n}\n        set dstaddr d{n % 97}\n"
+        "        set action accept\n        set service HTTPS\n    next\n"
+        for n in range(1, 9001)
+    )
+    last = policies.split("    next\n")[4999].replace("edit 5000", "edit 9001")
+    path = tmp_path / "fgt.conf"
+    path.write_text(f"config firewall policy\n{policies}{last}    next\nend\n")
+    started = time.monotonic()
+    findings, _, _ = run_vendor_audit("fortinet", str(path))
+    assert time.monotonic() - started < 25
+    shadowed = [f for f in findings if f["id"] == "CASHEL-FORTINET-REDUNDANCY-001"]
+    assert [f["rule_id"] for f in shadowed] == ["9001"]
+    assert shadowed[0]["metadata"]["shadowing_policy_id"] == "5000"

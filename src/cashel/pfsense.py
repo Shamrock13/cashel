@@ -417,7 +417,7 @@ def check_deny_all_pf(rules):
 
 def check_redundant_rules_pf(rules):
     findings = []
-    seen = []
+    seen = set()
     for r in rules:
         name = r["descr"] or "unnamed"
         scope = _rule_scope(r)
@@ -453,7 +453,7 @@ def check_redundant_rules_pf(rules):
                 )
             )
         else:
-            seen.append(sig)
+            seen.add(sig)
     return findings
 
 

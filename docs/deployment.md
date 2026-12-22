@@ -290,12 +290,15 @@ Two paths **must** survive container restarts and re-deploys:
 | `/data/cashel.db` | All audits, history, users, schedules, settings | **All data lost** |
 | `/keys/cashel.key` (or `CASHEL_KEY_FILE`) | Fernet encryption key | Encrypted SSH passwords and API keys become unreadable |
 
-Back up both. The database is a single SQLite file — a simple `cp` or `rsync` is sufficient.
+Back up both. Do not copy `cashel.db` with `cp` while Cashel is running: recent changes are in a second file (`cashel.db-wal`), so the copy can miss them. This command makes a complete copy from the running container:
 
 ```bash
-# Quick backup
-cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
+docker exec cashel python -c "import sqlite3; sqlite3.connect('/data/cashel.db').backup(sqlite3.connect('/data/backup.db'))"
+docker cp cashel:/data/backup.db "backups/cashel_$(date +%Y%m%d).db"
+docker cp cashel:/data/cashel.key backups/   # or your CASHEL_KEY_FILE
 ```
+
+To restore, stop Cashel, delete `cashel.db-wal` and `cashel.db-shm`, put the copy back as `cashel.db`, and start it again.
 
 ---
 
@@ -315,6 +318,8 @@ cp data/cashel.db "backups/cashel_$(date +%Y%m%d).db"
    ```
 
 No manual database migrations are required. The schema uses `CREATE TABLE IF NOT EXISTS` — new tables and columns are added automatically on startup.
+
+To go back to the earlier version, start the previous image again. Upgrades only add tables and columns, so the earlier version can read the database. Restore the backup from before the upgrade only if the data itself is wrong.
 
 ---
 

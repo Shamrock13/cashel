@@ -15,6 +15,7 @@ import hashlib
 import json
 
 from .models.findings import make_finding
+from .models.rules import NormalizedRule, ScopeIndex
 
 
 def _f(
@@ -80,6 +81,37 @@ def _covers(broad, narrow):
     if b & {"any", "all", "*"}:
         return True
     return n.issubset(b)
+
+
+class _EarlierRules:
+    """The rules above the current one, in order."""
+
+    def __init__(self) -> None:
+        self._rules: list[tuple] = []
+        self._sources = ScopeIndex()
+        self._destinations = ScopeIndex()
+
+    def add(self, rule: NormalizedRule, *details) -> None:
+        self._sources.add(len(self._rules), rule.source)
+        self._destinations.add(len(self._rules), rule.destination)
+        self._rules.append((rule, *details))
+
+    def that_may_cover(self, rule: NormalizedRule):
+        """Yield (rule, *details) for each earlier rule worth a full comparison."""
+        options = [
+            found
+            for found in (
+                self._sources.candidates(rule.source),
+                self._destinations.candidates(rule.destination),
+            )
+            if found is not None
+        ]
+        if not options:
+            yield from self._rules
+            return
+        shortest = min(options, key=lambda lists: sum(map(len, lists)))
+        for position in sorted(p for positions in shortest for p in positions):
+            yield self._rules[position]
 
 
 def _forti_policy_name(policy):
@@ -158,7 +190,7 @@ def check_shadow_rules_pa(rules):
     from .paloalto import _rule_context, normalize_rule, rule_container
 
     findings = []
-    containers: dict = {}  # vsys -> list of (name, normalized rule, applications)
+    containers: dict[str, _EarlierRules] = {}  # by vsys
 
     for rule in rules:
         name = rule.get("name", "unnamed")
@@ -171,9 +203,9 @@ def check_shadow_rules_pa(rules):
         if disabled:
             continue
         normalized = normalize_rule(rule)
-        active = containers.setdefault(rule_container(rule), [])
+        active = containers.setdefault(rule_container(rule), _EarlierRules())
 
-        for e_name, e_rule, e_app in active:
+        for e_rule, e_name, e_app in active.that_may_cover(normalized):
             if (
                 e_rule.source.covers(normalized.source)
                 and e_rule.destination.covers(normalized.destination)
@@ -214,7 +246,7 @@ def check_shadow_rules_pa(rules):
                 )
                 break
 
-        active.append((name, normalized, app))
+        active.add(normalized, name, app)
 
     return findings
 
@@ -231,7 +263,7 @@ def check_shadow_rules_forti(policies):
     from .fortinet import normalize_policy
 
     findings = []
-    vdoms: dict = {}  # VDOM -> list of (name, normalized rule, policy)
+    vdoms: dict[str, _EarlierRules] = {}  # by VDOM
 
     for p in policies:
         if p.get("status") == "disable":
@@ -242,9 +274,9 @@ def check_shadow_rules_forti(policies):
         dst = p.get("dstaddr", [])
         svc = p.get("service", [])
         rule = normalize_policy(p)
-        active = vdoms.setdefault(p.get("vdom", ""), [])
+        active = vdoms.setdefault(p.get("vdom", ""), _EarlierRules())
 
-        for e_name, e_rule, e_policy in active:
+        for e_rule, e_name, e_policy in active.that_may_cover(rule):
             if (
                 e_rule.source.covers(rule.source)
                 and e_rule.destination.covers(rule.destination)
@@ -289,7 +321,7 @@ def check_shadow_rules_forti(policies):
                 )
                 break
 
-        active.append((name, rule, p))
+        active.add(rule, name, p)
 
     return findings
 
