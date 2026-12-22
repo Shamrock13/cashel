@@ -37,14 +37,17 @@ def _resolve_vendor(vendor: str | None, file: str) -> str:
         if vendor not in _VALID_VENDORS:
             typer.echo(f"Unknown vendor: {vendor}. Use: {', '.join(_VALID_VENDORS)}")
             raise typer.Exit(1)
-        return vendor
-    from ._vendor_helpers import detect_vendor
+        if vendor != "asa":
+            return vendor
+    from ._vendor_helpers import detect_vendor, resolve_vendor
 
     try:
         content = Path(file).read_text(errors="replace")
     except OSError as exc:
         typer.echo(f"Cannot read file: {exc}", err=True)
         raise typer.Exit(1)
+    if vendor:  # FTD configs look like ASA; the web app sorts them the same way
+        return resolve_vendor(vendor, content, file) or vendor
     detected = detect_vendor(content, Path(file).name)
     if not detected or detected not in _VALID_VENDORS:
         typer.echo(

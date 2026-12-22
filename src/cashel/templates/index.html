@@ -1785,14 +1785,6 @@
                         <option value="low">Low findings</option>
                         <option value="total">Total findings</option>
                       </optgroup>
-                      <optgroup label="Compliance (%)">
-                        <option value="pci">PCI-DSS</option>
-                        <option value="cis">CIS</option>
-                        <option value="nist">NIST</option>
-                        <option value="hipaa">HIPAA</option>
-                        <option value="soc2">SOC2</option>
-                        <option value="stig">STIG</option>
-                      </optgroup>
                     </select>
                   </div>
                 </div>
@@ -3708,12 +3700,12 @@
   function findingClass(f) {
     const msg = findingText(f);
     if (msg.includes("[ERROR]")) return "crit";
-    if (msg.includes("[LOW]")) return "low";
-    if (msg.includes("[CRITICAL]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "crit";
-    if (msg.includes("[HIGH]")   && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "high";
-    if (msg.includes("[MEDIUM]") && !msg.match(/PCI-|CIS-|NIST-|HIPAA-|SOC2-|STIG-/)) return "med";
-    if (msg.match(/PCI-HIGH|CIS-HIGH|NIST-HIGH|HIPAA-HIGH|SOC2-HIGH|STIG-CAT-I\]/))   return "compliance-high";
-    if (msg.match(/PCI-MEDIUM|CIS-MEDIUM|NIST-MEDIUM|HIPAA-MEDIUM|SOC2-MEDIUM|STIG-CAT-II\]|STIG-CAT-III\]/)) return "compliance-med";
+    // Only the tag at the start counts: a rule can be named "PCI-WEB".
+    const tag = (msg.match(/^\s*\[([A-Z0-9-]+)\]/) || [])[1] || "";
+    const severity = { CRITICAL: "crit", HIGH: "high", MEDIUM: "med", LOW: "low" }[tag];
+    if (severity) return severity;
+    if (tag === "STIG-CAT-I" || tag.endsWith("-HIGH")) return "compliance-high";
+    if (tag.startsWith("STIG-CAT-") || tag.endsWith("-MEDIUM")) return "compliance-med";
     return "";
   }
 

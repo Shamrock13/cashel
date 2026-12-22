@@ -19,8 +19,8 @@ logger = logging.getLogger(__name__)
 # Valid metric keys and their source paths in the audit summary dict.
 # Severity counts are top-level keys; compliance metrics live under summary["compliance"][fw]["score"].
 _SEVERITY_METRICS = {"critical", "high", "medium", "low", "total"}
-_COMPLIANCE_METRICS = {"pci", "cis", "nist", "hipaa", "soc2", "stig"}
-VALID_METRICS = _SEVERITY_METRICS | _COMPLIANCE_METRICS | {"score"}
+COMPLIANCE_METRICS = {"pci", "cis", "nist", "hipaa", "soc2", "stig"}
+VALID_METRICS = _SEVERITY_METRICS | COMPLIANCE_METRICS | {"score"}
 VALID_OPERATORS = {"lt", "gte"}
 
 # Sentinel for manual/API-triggered audits (not from a schedule).
@@ -311,7 +311,7 @@ def _extract_metric(summary: dict, metric: str) -> float | None:
     if metric in _SEVERITY_METRICS:
         v = summary.get(metric)
         return float(v) if v is not None else None
-    if metric in _COMPLIANCE_METRICS:
+    if metric in COMPLIANCE_METRICS:
         compliance = summary.get("compliance") or {}
         fw_data = compliance.get(metric) or {}
         v = fw_data.get("score")

@@ -440,3 +440,86 @@ def test_gunicorn_starts_one_scheduler_and_restarts_it(db, monkeypatch):
         return False
 
     _wait_for(gone)
+
+
+# ── Recovery and isolation ────────────────────────────────────────────────────
+
+
+def _until(done, seconds=5):
+    end = time.monotonic() + seconds
+    while not done() and time.monotonic() < end:
+        time.sleep(0.02)
+    return done()
+
+
+def test_an_interrupted_run_sends_the_error_alert_once(pulls):
+    schedule_id = make(notify_on_error=True)
+    due = schedule_runs.last_due({"hour": 12}, NOON)
+    schedule_runs.claim(schedule_id, due, "dead")
+    assert schedule_runs.Run(schedule_id, schedule_runs._key(due), "dead").begin_save()
+    _expire_leases()
+    for scheduler in (Scheduler(), Scheduler()):
+        scheduler.tick(NOON)
+        scheduler.wait()
+    assert _until(lambda: pulls["slack"])
+    time.sleep(0.1)
+    assert len(pulls["slack"]) == 1
+    assert pulls["ssh"] == []
+
+
+def test_a_crash_while_sending_the_error_alert_does_not_repeat_the_audit(
+    pulls, monkeypatch
+):
+    import cashel.notify as notify
+
+    def unreachable():
+        raise RuntimeError("no route to host")
+
+    pulls["hook"] = unreachable
+    send = notify.send_slack
+    survivor = Scheduler()
+
+    def another_scheduler_looks(*args, **kwargs):
+        send(*args, **kwargs)
+        _expire_leases()  # what is left behind when the process dies here
+        survivor.tick(NOON)
+        survivor.wait()
+
+    monkeypatch.setattr(notify, "send_slack", another_scheduler_looks)
+    make(notify_on_error=True)
+    scheduler = Scheduler()
+    scheduler.tick(NOON)
+    scheduler.wait()
+    assert len(pulls["ssh"]) == 1
+    assert len(pulls["slack"]) == 1
+
+
+def test_one_broken_schedule_does_not_stop_the_others_or_look_healthy(pulls):
+    broken = make(name="broken", frequency="weekly", host="10.0.0.9")
+    make(name="good")
+    conn = db_mod.get_conn()
+    conn.execute("UPDATE schedules SET day_of_week='someday' WHERE id=?", (broken,))
+    conn.commit()
+    scheduler = Scheduler()
+    with pytest.raises(ValueError):
+        scheduler.tick(NOON)
+    scheduler.wait()
+    assert pulls["ssh"] == [("asa", "10.0.0.1")]
+    assert not schedule_runs.scheduler_running()
+
+    schedule_store.delete_schedule(broken)
+    scheduler.tick(NOON)
+    assert schedule_runs.scheduler_running()
+
+
+def test_devices_behind_one_address_have_their_own_history(pulls):
+    make(tag="")
+    make(tag="", port=2222)
+    scheduler = Scheduler()
+    scheduler.tick(NOON)
+    scheduler.wait()
+    rows = db_mod.get_conn().execute("SELECT tag, version FROM audits").fetchall()
+    assert {tuple(row) for row in rows} == {
+        ("ASA@10.0.0.1", 1),
+        ("ASA@10.0.0.1:2222", 1),
+    }

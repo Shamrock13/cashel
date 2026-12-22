@@ -49,7 +49,7 @@ def resolve_vendor(vendor: str, content: str, filename: str) -> str | None:
     return resolved
 
 
-def _has_azure_rules(item) -> bool:
+def has_azure_rules(item) -> bool:
     if not isinstance(item, dict):
         return False
     props = item.get("properties")
@@ -82,11 +82,11 @@ def detect_vendor(content: str, filename: str) -> str | None:
                     or "IpPermissions" in data
                 ):
                     return "aws"
-                if _has_azure_rules(data):
+                if has_azure_rules(data):
                     return "azure"
                 if isinstance(data.get("value"), list):
                     # Could be az network nsg list output
-                    if data["value"] and _has_azure_rules(data["value"][0]):
+                    if data["value"] and has_azure_rules(data["value"][0]):
                         return "azure"
                 if (
                     "items" in data
@@ -106,7 +106,7 @@ def detect_vendor(content: str, filename: str) -> str | None:
                 first = data[0]
                 if "GroupId" in first or "IpPermissions" in first:
                     return "aws"
-                if _has_azure_rules(first):
+                if has_azure_rules(first):
                     return "azure"
                 if "direction" in first and ("allowed" in first or "denied" in first):
                     return "gcp"

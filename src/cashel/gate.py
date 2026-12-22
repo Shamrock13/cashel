@@ -75,11 +75,16 @@ _SCOPE_KEYS = (
 )
 
 _LEADING_TAG_RE = re.compile(r"^\s*\[[A-Z0-9-]+\]\s*")
+# Older archives hold SNMP communities that findings now redact. Leaving the
+# value out keeps an unchanged one from looking like a new finding.
+_COMMUNITY_RE = re.compile(
+    r"(snmp-server community (?:[08] )?|snmp community |community (?:string )?')[^\s']+"
+)
 
 
 def _message_key(finding) -> str:
     message = finding.get("message") if isinstance(finding, dict) else finding
-    return _LEADING_TAG_RE.sub("", str(message or ""))
+    return _COMMUNITY_RE.sub(r"\1", _LEADING_TAG_RE.sub("", str(message or "")))
 
 
 def _rule_key(finding: dict) -> str:
@@ -91,7 +96,7 @@ def _rule_key(finding: dict) -> str:
         return re.sub(r"\s+log(?:\s.*)?$", "", line, flags=re.IGNORECASE)
     for key in ("rule_id", "rule_name", "affected_object"):
         if finding.get(key):
-            return str(finding[key])
+            return _COMMUNITY_RE.sub(r"\1", str(finding[key]))
     return _message_key(finding)
 
 

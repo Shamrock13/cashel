@@ -328,7 +328,7 @@ def parse_iptables(filepath: str) -> tuple[dict, str | None]:
       ``is_ipv6``  — True if ip6tables-save format detected
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             content = fh.read()
     except OSError as exc:
         return {}, f"Failed to read iptables file: {exc}"
@@ -776,7 +776,7 @@ def parse_nftables(filepath: str) -> tuple[list, str | None]:
     Returns (tables_list, error_or_None).
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             content = fh.read()
     except OSError as exc:
         return [], f"Failed to read nftables file: {exc}"

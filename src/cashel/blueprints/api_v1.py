@@ -55,6 +55,7 @@ def _api_err(message, status=400):
 
 @api_bp.route("/audit", methods=["POST"])
 @limiter.limit("30/minute")
+@_require_role("admin", "auditor")
 def api_audit():
     """Audit a firewall config file and return findings with a security score.
     ---

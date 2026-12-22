@@ -665,6 +665,12 @@ class TestWebAuth(unittest.TestCase):
                 )
                 self.assertEqual(deleted.status_code, 200)
                 self.assertTrue(deleted.get_json()["deleted"])
+                again = client.delete(
+                    f"/schedules/{schedule_id}",
+                    headers={"X-API-Key": api_key},
+                )
+                self.assertEqual(again.status_code, 200)
+                self.assertFalse(again.get_json()["deleted"])
             finally:
                 schedules_bp.scheduler_run_now = orig_run_now
         finally:
@@ -680,10 +686,11 @@ class TestWebAuth(unittest.TestCase):
 
             save_settings({**get_settings(), "auth_enabled": True})
 
-            resp = client.post(
-                "/audit", headers={"X-API-Key": api_key}, data={"vendor": "asa"}
-            )
-            self.assertEqual(resp.status_code, 403)
+            for path in ("/audit", "/api/v1/audit"):
+                resp = client.post(
+                    path, headers={"X-API-Key": api_key}, data={"vendor": "asa"}
+                )
+                self.assertEqual(resp.status_code, 403, path)
         finally:
             self._teardown(tmp, orig, orig_conn)
 
@@ -756,6 +763,44 @@ class TestWebAuth(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             data = resp.get_json()
             self.assertTrue(data["ok"])
+        finally:
+            self._teardown(tmp, orig, orig_conn)
+
+    def test_a_deleted_user_loses_access_at_once(self):
+        client, tmp, orig, orig_conn = self._setup()
+        try:
+            us.create_user("owner", "supersecretpass1", "admin")
+            viewer = us.create_user("viewonly", "supersecretpass1", "viewer")
+            from cashel.settings import save_settings, get_settings
+
+            save_settings({**get_settings(), "auth_enabled": True})
+            login = {"username": "viewonly", "password": "supersecretpass1"}
+            client.post("/login", data=login)
+            self.assertEqual(client.get("/archive").status_code, 200)
+            self.assertEqual(client.get("/settings").status_code, 403)
+            us.delete_user(viewer["id"])
+            self.assertEqual(client.get("/api/v1/history").status_code, 401)
+            for path in ("/archive", "/settings", "/auth/users"):
+                self.assertEqual(client.get(path).status_code, 302, path)
+            new = {"username": "evil", "password": "supersecretpass1", "role": "admin"}
+            client.post("/auth/users", json=new)
+            self.assertIsNone(us.get_user_by_username("evil"))
+        finally:
+            self._teardown(tmp, orig, orig_conn)
+
+    def test_an_alert_that_could_never_fire_is_refused(self):
+        client, tmp, orig, orig_conn = self._setup()
+        try:
+            owner = us.create_user("owner", "supersecretpass1", "admin")
+            headers = {"X-API-Key": us.generate_api_key(owner["id"])}
+            alert = {"operator": "lt", "threshold_value": 80}
+            for metric, code in (("pci", 400), ("score", 201)):
+                saved = client.post(
+                    "/settings/alert-thresholds",
+                    json={**alert, "metric": metric},
+                    headers=headers,
+                )
+                self.assertEqual(saved.status_code, code)
         finally:
             self._teardown(tmp, orig, orig_conn)
 

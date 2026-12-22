@@ -58,7 +58,7 @@ Set `CASHEL_PDF_PAGE_FORMAT` to override the default `Letter` page size, or
 | `REPORTS_FOLDER` | No | `/tmp/cashel_reports` | Generated report storage. Use `/data/reports` in Docker/Render. |
 | `PLAYWRIGHT_BROWSERS_PATH` | No | Playwright default | Browser install path. Docker images set this to `/ms-playwright` for non-root PDF rendering. |
 | `CASHEL_SECURE_COOKIES` | No | `false` | Set to `true` when serving over HTTPS. Marks session cookie with `Secure` flag. |
-| `WEB_CONCURRENCY` | No | `1` | Gunicorn worker count. Keep at `1` on single-CPU hosts to avoid OOM. |
+| `WEB_CONCURRENCY` | No | `2` | Gunicorn worker count. Set to `1` on single-CPU hosts to avoid OOM. |
 | `PORT` | No | `5000` | Internal port Gunicorn binds to (do not expose directly). |
 
 Generate required secrets:
@@ -93,7 +93,8 @@ cashel-prod/
 ```yaml
 services:
   cashel:
-    image: ghcr.io/shamrock13/cashel:latest
+    container_name: cashel
+    build: https://github.com/Shamrock13/cashel.git
     restart: unless-stopped
     environment:
       CASHEL_SECRET: "${CASHEL_SECRET}"
@@ -225,7 +226,8 @@ Caddy handles TLS automatically via ACME/Let's Encrypt — no manual certificate
 ```yaml
 services:
   cashel:
-    image: ghcr.io/shamrock13/cashel:latest
+    container_name: cashel
+    build: https://github.com/Shamrock13/cashel.git
     restart: unless-stopped
     environment:
       CASHEL_SECRET: "${CASHEL_SECRET}"
@@ -312,14 +314,17 @@ To restore, stop Cashel, delete `cashel.db-wal` and `cashel.db-shm`, put the cop
 
 **Once, if `/data/settings.json` does not exist yet:** earlier Docker images kept settings inside the container, where an upgrade deletes them. Move them to the data volume before you replace the container, and set `SETTINGS_FILE=/data/settings.json` in your compose file:
 
+The commands on this page use the container name `cashel`. `docker ps` shows yours.
+
 ```bash
 docker exec cashel cp /home/cashel/.config/cashel/settings.json /data/settings.json
 ```
 
-1. Pull the new image:
+1. Back up the three files above, then build the new version:
    ```bash
-   docker compose pull cashel
+   docker compose build --pull cashel
    ```
+   There is no prebuilt image to pull. If your compose file has `build: .`, run `git pull` first. In the repository's own compose file the service is called `app`.
 2. Restart the container (SQLite schema migrations run automatically on startup):
    ```bash
    docker compose up -d cashel
@@ -331,7 +336,7 @@ docker exec cashel cp /home/cashel/.config/cashel/settings.json /data/settings.j
 
 No manual database migrations are required. The schema uses `CREATE TABLE IF NOT EXISTS` — new tables and columns are added automatically on startup.
 
-To go back to the earlier version, start the previous image again. Upgrades only add tables and columns, so the earlier version can read the database. Restore the backup from before the upgrade only if the data itself is wrong.
+To go back to the earlier version, build it again (`git checkout <old version>`, or add `#<old version>` to the `build` address) and start it. Upgrades only add tables and columns, so the earlier version can read the database. Restore the backup from before the upgrade only if the data itself is wrong.
 
 ---
 

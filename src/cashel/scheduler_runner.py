@@ -4,8 +4,83 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 logger = logging.getLogger(__name__)
+
+
+def _extra_webhook_domains(settings: dict) -> list[str]:
+    allowlist = settings.get("webhook_allowlist", "")
+    return [d.strip() for d in allowlist.split(",") if d.strip()]
+
+
+def _device_label(schedule: dict, vendor: str) -> str:
+    """Name the device, for example ``ASA@10.0.0.1``. Also the default tag.
+
+    Several firewalls can sit behind one address on different ports, so a
+    non-standard port is part of the name.
+    """
+    port = "" if schedule["port"] == 22 else f":{schedule['port']}"
+    return f"{vendor.upper()}@{schedule['host']}{port}"
+
+
+def _record_failure(schedule: dict, vendor: str, error: str) -> None:
+    from .activity_log import log_activity, ACTION_SSH_CONNECT
+    from .schedule_store import record_run
+
+    record_run(schedule["id"], "error", error)
+    log_activity(
+        ACTION_SSH_CONNECT,
+        _device_label(schedule, vendor),
+        vendor=vendor,
+        success=False,
+        error=error,
+        details={"host": schedule["host"], "scheduled": True},
+    )
+
+
+def _send_failure_alerts(schedule: dict, error: str) -> None:
+    from .notify import send_slack, send_teams, send_email
+    from .settings import get_settings
+
+    if not schedule.get("notify_on_error"):
+        return
+    settings = get_settings()
+    for send, key in (
+        (send_slack, "notify_slack_webhook"),
+        (send_teams, "notify_teams_webhook"),
+    ):
+        send(
+            schedule.get(key, ""),
+            schedule,
+            {},
+            [],
+            error=error,
+            extra_webhook_domains=_extra_webhook_domains(settings),
+        )
+    send_email(
+        schedule.get("notify_email", ""), schedule, {}, [], settings, error=error
+    )
+
+
+def report_interrupted(schedule_id: str) -> None:
+    """Report a run that stopped part way and could not be repeated.
+
+    The alerts go out in the background, so slow mail cannot delay the scheduler.
+    """
+    from .schedule_store import get_schedule
+
+    schedule = get_schedule(schedule_id)
+    if schedule is None:
+        return
+    error = (
+        "The scheduler stopped during this audit. Check Audit History, "
+        "then use Run now if the result is missing."
+    )
+    _record_failure(schedule, schedule["vendor"], error)
+    threading.Thread(
+        target=_send_failure_alerts, args=(schedule, error), daemon=True
+    ).start()
 
 
 # ── Job execution ──────────────────────────────────────────────────────────────
@@ -50,57 +125,25 @@ def _run_scheduled_audit(schedule_id: str, run=None):
     username = schedule["username"]
     password = get_password(schedule_id)
     compliance = schedule.get("compliance") or None
-    label = f"{vendor.upper()}@{host}"
+    label = _device_label(schedule, vendor)
 
     upload_folder = os.environ.get("UPLOAD_FOLDER", "/tmp/cashel_uploads")
     os.makedirs(upload_folder, exist_ok=True)
 
     settings = get_settings()
-    _extra_domains = [
-        d.strip() for d in settings.get("webhook_allowlist", "").split(",") if d.strip()
-    ]
+    _extra_domains = _extra_webhook_domains(settings)
 
     def report_failure(error: str) -> None:
-        # The worker that took this run over reports its own result.
-        if run is not None and not run.renew():
+        # Closing the run first means a crash while the alerts are being sent
+        # cannot repeat the audit and send them twice. It also fails when
+        # another worker took this run over; that one reports its own result.
+        if run is not None and not run.finish():
             logger.warning(
                 "Schedule %s was taken over; not reporting: %s", schedule_id, error
             )
             return
-        record_run(schedule_id, "error", error)
-        log_activity(
-            ACTION_SSH_CONNECT,
-            label,
-            vendor=vendor,
-            success=False,
-            error=error,
-            details={"host": host, "scheduled": True},
-        )
-        if schedule.get("notify_on_error"):
-            send_slack(
-                schedule.get("notify_slack_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=error,
-                extra_webhook_domains=_extra_domains,
-            )
-            send_teams(
-                schedule.get("notify_teams_webhook", ""),
-                schedule,
-                {},
-                [],
-                error=error,
-                extra_webhook_domains=_extra_domains,
-            )
-            send_email(
-                schedule.get("notify_email", ""),
-                schedule,
-                {},
-                [],
-                settings,
-                error=error,
-            )
+        _record_failure(schedule, vendor, error)
+        _send_failure_alerts(schedule, error)
 
     # ── SSH pull ──────────────────────────────────────────────────────────────
     temp_path = None
@@ -119,7 +162,7 @@ def _run_scheduled_audit(schedule_id: str, run=None):
         )
         if schedule["vendor"] == "cisco":
             vendor = resolve_vendor("cisco", content, "") or "asa"
-            label = f"{vendor.upper()}@{host}"
+            label = _device_label(schedule, vendor)
     except Exception as e:
         report_failure(str(e))
         return
@@ -292,7 +335,5 @@ def _dispatch_regression_event(
 
 def run_now(schedule_id: str):
     """Fire the scheduled audit immediately in a daemon thread."""
-    import threading
-
     t = threading.Thread(target=_run_scheduled_audit, args=(schedule_id,), daemon=True)
     t.start()

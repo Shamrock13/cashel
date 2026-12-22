@@ -8,7 +8,7 @@ Vendors covered: Cisco ASA, Cisco FTD, Palo Alto, Fortinet, pfSense, Juniper SRX
 
 import re
 
-from .asa_exposure import acls_needing_deny
+from .asa_exposure import acls_needing_deny, show_community, snmp_line
 from .audit_engine import TELNET_ACCESS_RE, _asa_acl_entries
 
 # ══════════════════════════════════════ CISCO ACCESS-LIST HELPERS ══
@@ -71,7 +71,7 @@ def check_cis_compliance(parse):
     # CIS 5 — SNMPv1/v2c community strings must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community string in use: {r.text.strip()} — migrate to SNMPv3"
+            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community string in use: {snmp_line(r.text)} — migrate to SNMPv3"
         )
 
     # CIS 6 — Telnet management access must be disabled
@@ -147,7 +147,7 @@ def check_pci_compliance(parse):
     # PCI Req 2.2 — SNMPv1/v2c must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c community string in use: {r.text.strip()} — PCI-DSS requires SNMPv3"
+            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c community string in use: {snmp_line(r.text)} — PCI-DSS requires SNMPv3"
         )
 
     # PCI Req 10.5 — Syslog server must be configured (log protection)
@@ -218,7 +218,7 @@ def check_nist_compliance(parse):
     # NIST IA-3 — Device authentication: SNMPv3 required
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c community string in use — NIST requires authenticated SNMPv3: {r.text.strip()}"
+            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c community string in use — NIST requires authenticated SNMPv3: {snmp_line(r.text)}"
         )
 
     # NIST CM-7 — Least functionality: SSH version lock
@@ -300,7 +300,7 @@ def check_cis_compliance_ftd(parse):
     # CIS 7 — SNMPv1/v2c must not be used
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[CIS-HIGH] CIS Control 7: SNMPv1/v2c community string configured — migrate to SNMPv3: {r.text.strip()}"
+            f"[CIS-HIGH] CIS Control 7: SNMPv1/v2c community string configured — migrate to SNMPv3: {snmp_line(r.text)}"
         )
 
     # CIS 8 — No Telnet
@@ -361,7 +361,7 @@ def check_pci_compliance_ftd(parse):
     # PCI 2.2 — SNMP
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c in use: {r.text.strip()} — PCI-DSS requires SNMPv3"
+            f"[PCI-HIGH] PCI Req 2.2: SNMPv1/v2c in use: {snmp_line(r.text)} — PCI-DSS requires SNMPv3"
         )
 
     # PCI 6.4 — IPS must be deployed
@@ -428,7 +428,7 @@ def check_nist_compliance_ftd(parse):
     # NIST IA-3 — SNMPv3 for device authentication
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c in use — NIST requires authenticated SNMPv3: {r.text.strip()}"
+            f"[NIST-HIGH] NIST IA-3: SNMPv1/v2c in use — NIST requires authenticated SNMPv3: {snmp_line(r.text)}"
         )
 
     # NIST AU-8 — NTP
@@ -1248,7 +1248,7 @@ def check_cis_compliance_juniper(data: dict) -> list:
     # CIS 5 — SNMPv1/v2c community strings
     for comm in re.findall(r"set snmp community (\S+)", content):
         findings.append(
-            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community '{comm}' — migrate to SNMPv3"
+            f"[CIS-HIGH] CIS Control 5: SNMPv1/v2c community '{show_community(comm)}' — migrate to SNMPv3"
         )
 
     # CIS 6 — NTP configured
@@ -1751,7 +1751,7 @@ def check_stig_compliance(parse):
     # CAT I — SNMPv1/v2c community strings (ASA STIG V-239962)
     for r in parse.find_objects(r"^snmp-server community"):
         findings.append(
-            f"[STIG-CAT-I] V-239962: SNMPv1/v2c community '{r.text.split()[2]}' must be replaced with SNMPv3"
+            f"[STIG-CAT-I] V-239962: SNMPv1/v2c community '{show_community(r.text.split()[2])}' must be replaced with SNMPv3"
         )
 
     # CAT II — SSH must be limited to version 2 (ASA STIG V-239946)
@@ -1996,7 +1996,7 @@ def check_stig_compliance_juniper(data: dict) -> list:
     # CAT I — SNMPv1/v2c community strings (SRX STIG V-66019)
     for comm in re.findall(r"set snmp community (\S+)", content):
         findings.append(
-            f"[STIG-CAT-I] V-66019: SNMPv1/v2c community '{comm}' — must migrate to SNMPv3"
+            f"[STIG-CAT-I] V-66019: SNMPv1/v2c community '{show_community(comm)}' — must migrate to SNMPv3"
         )
 
     # CAT I — any/any/any permit (SRX STIG V-65981)

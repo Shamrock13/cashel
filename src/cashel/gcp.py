@@ -98,7 +98,7 @@ def parse_gcp_firewall(filepath: str) -> tuple[list[dict], str | None]:
     Returns (rules_list, error_str_or_None).
     """
     try:
-        with open(filepath) as fh:
+        with open(filepath, encoding="utf-8", errors="replace") as fh:
             data = json.load(fh)
     except Exception as exc:
         return [], f"Failed to parse GCP firewall JSON: {exc}"

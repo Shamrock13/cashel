@@ -180,3 +180,22 @@ def test_history_compare_lists_escalations(monkeypatch):
     assert result["escalated_findings"] == [
         "[CRITICAL] Rule 'web' is too open (was MEDIUM)"
     ]
+
+
+def test_redacted_snmp_communities_match_older_archives():
+    old = {
+        "id": "CASHEL-JUNIPER-PROTOCOL-002",
+        "severity": "HIGH",
+        "message": "[HIGH] SNMPv1/v2c community string 's3cret' configured.",
+        "affected_object": "snmp community s3cret",
+    }
+    new = {key: value.replace("s3cret", "<redacted>") for key, value in old.items()}
+    ftd = "[HIGH] SNMPv1/v2c community string in use: snmp-server community {}"
+    for before, after in (
+        ([old], [new]),
+        ([old["message"]], [new]),
+        ([ftd.format("s3cret")], [ftd.format("<redacted>")]),
+    ):
+        changes = compare_findings(after, before)
+        assert not any(changes.values()), changes
+        assert compare_findings(after * 2, before)["new"]

@@ -79,7 +79,7 @@ def parse_aws_sg(filepath):
     Returns (list[group_dict], error_str_or_None).
     """
     try:
-        with open(filepath, "r") as f:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
             data = json.load(f)
     except Exception as e:
         return None, f"Failed to parse AWS Security Group JSON: {e}"
