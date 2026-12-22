@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .models.findings import make_finding
+from .cloud_entries import readable_entries
+from .models.findings import incomplete_findings, make_finding
 
 # Ports that should never be open to the world
 SENSITIVE_PORTS = {
@@ -530,7 +531,8 @@ def audit_aws_sg(filepath):
     groups, error = parse_aws_sg(filepath)
     if error:
         return [_f("HIGH", "hygiene", f"[ERROR] {error}", "")], []
-    findings = []
+    groups, problems = readable_entries("aws", groups)
+    findings = incomplete_findings(problems, "aws")
     findings += check_wide_open_ingress(groups)
     findings += check_wide_open_egress(groups)
     findings += check_missing_descriptions(groups)

@@ -5,7 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .models.findings import make_finding
+from .cloud_entries import readable_entries
+from .models.findings import incomplete_findings, make_finding
 
 SENSITIVE_PORTS = {
     "22": "SSH",
@@ -95,7 +96,21 @@ def parse_azure_nsg(filepath):
     else:
         return None, "Unrecognized Azure NSG JSON format."
 
+    if isinstance(nsgs, list):
+        nsgs = [_flatten(nsg) for nsg in nsgs]
     return nsgs, None
+
+
+def _flatten(nsg):
+    """Lift the rules out of "properties", where ARM and REST exports keep them."""
+    props = nsg.get("properties") if isinstance(nsg, dict) else None
+    return {**props, **nsg} if isinstance(props, dict) else nsg
+
+
+def _any_source(props):
+    """The first source that means anywhere, or "" when there is none."""
+    sources = _list_or_single(props, "sourceAddressPrefix", "sourceAddressPrefixes")
+    return next((source for source in sources if source in _ANY_SOURCES), "")
 
 
 def _props(rule):
@@ -218,13 +233,13 @@ def check_inbound_any(nsgs):
             props = _props(rule)
             direction = props.get("direction", "")
             access = props.get("access", "")
-            src = props.get("sourceAddressPrefix", "")
+            src = _any_source(props)
             rule_name = rule.get("name", "unnamed")
             priority = props.get("priority", "?")
 
             if direction != "Inbound" or access != "Allow":
                 continue
-            if src not in _ANY_SOURCES:
+            if not src:
                 continue
 
             ports = _port_ranges(props)
@@ -349,7 +364,7 @@ def check_high_priority_allow_all(nsgs):
             if (
                 props.get("direction") == "Inbound"
                 and props.get("access") == "Allow"
-                and props.get("sourceAddressPrefix") in _ANY_SOURCES
+                and _any_source(props)
                 and ("*" in _port_ranges(props) or not _port_ranges(props))
                 and int(priority) < 500
             ):
@@ -366,7 +381,7 @@ def check_high_priority_allow_all(nsgs):
                             nsg_name,
                             rule_name,
                             priority,
-                            props.get("sourceAddressPrefix", ""),
+                            _any_source(props),
                         ),
                         title="High-priority allow-all inbound rule",
                         evidence=_rule_evidence(nsg, rule),
@@ -448,7 +463,8 @@ def audit_azure_nsg(filepath):
                 metadata={"nsg_name": "", "flow_log_state": "unknown"},
             )
         ], []
-    findings = []
+    nsgs, problems = readable_entries("azure", nsgs)
+    findings = incomplete_findings(problems, "azure")
     findings += check_inbound_any(nsgs)
     findings += check_missing_flow_logs(nsgs)
     findings += check_high_priority_allow_all(nsgs)

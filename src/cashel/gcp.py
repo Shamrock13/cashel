@@ -22,7 +22,8 @@ from __future__ import annotations
 import hashlib
 import json
 
-from .models.findings import make_finding
+from .cloud_entries import readable_entries
+from .models.findings import incomplete_findings, make_finding
 
 SENSITIVE_PORTS = {
     "22": "SSH",
@@ -644,7 +645,8 @@ def audit_gcp_firewall(filepath: str) -> tuple[list[dict], list[dict]]:
             )
         ], []
 
-    findings: list[dict] = []
+    rules, problems = readable_entries("gcp", rules)
+    findings = incomplete_findings(problems, "gcp")
     findings += check_internet_ingress_gcp(rules)
     findings += check_unrestricted_egress_gcp(rules)
     findings += check_default_network_rules_gcp(rules)
