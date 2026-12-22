@@ -92,10 +92,12 @@ class Scheduler:
 
 
 def _loop(stop: threading.Event) -> None:
+    from .advisories import store
     from .db import init_db
 
     init_db()
     scheduler = Scheduler()
+    refresh: threading.Thread | None = None
     while not stop.is_set():
         try:
             scheduler.tick()
@@ -103,6 +105,11 @@ def _loop(stop: threading.Event) -> None:
             # A locked database must not end the service. If passes keep
             # failing, the heartbeat goes stale and /health/scheduler reports it.
             logger.exception("Scheduler pass failed")
+        try:
+            if not (refresh and refresh.is_alive()) and store.refresh_due():
+                refresh = store.refresh_in_background()
+        except Exception:  # noqa: BLE001
+            logger.exception("Advisory refresh could not start")
         stop.wait(POLL_SECONDS)
 
 

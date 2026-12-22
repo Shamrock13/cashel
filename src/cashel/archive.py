@@ -3,6 +3,7 @@
 import json
 import os
 import uuid
+import zlib
 from datetime import datetime
 
 from .db import get_conn
@@ -12,7 +13,9 @@ from .gate import compare_findings, config_provenance
 # ── Persistence ───────────────────────────────────────────────────────────────
 
 
-def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
+def save_audit(
+    filename, vendor, findings, summary, config_path=None, tag=None, advisories=None
+):
     """
     Save an audit result to the archive.
     Returns (entry_id, entry_dict).
@@ -45,8 +48,9 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
         conn.execute(
             """
             INSERT INTO audits (id, filename, vendor, timestamp, fingerprint,
-                                summary, findings, tag, version, provenance)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                summary, findings, tag, version, provenance,
+                                advisories)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry_id,
@@ -59,6 +63,7 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
                 tag or None,
                 version,
                 json.dumps(provenance),
+                _pack(advisories),
             ),
         )
 
@@ -73,6 +78,7 @@ def save_audit(filename, vendor, findings, summary, config_path=None, tag=None):
         "tag": tag or None,
         "version": version,
         "provenance": provenance,
+        "advisories": advisories,
     }
 
     from cashel import webhooks
@@ -130,7 +136,16 @@ def list_archive():
     """Return all archived entries sorted newest-first."""
     conn = get_conn()
     rows = conn.execute("SELECT * FROM audits ORDER BY timestamp DESC").fetchall()
-    return [_row_to_dict(row) for row in rows]
+    return [_without_advisory_items(_row_to_dict(row)) for row in rows]
+
+
+def set_advisories(entry_id, advisories):
+    """Store the advisory result of an audit whose version was not known."""
+    conn = get_conn()
+    with conn:
+        conn.execute(
+            "UPDATE audits SET advisories=? WHERE id=?", (_pack(advisories), entry_id)
+        )
 
 
 def get_entry(entry_id):
@@ -210,9 +225,25 @@ def compare_entries(id_a, id_b):
 # ── Internal helpers ───────────────────────────────────────────────────────────
 
 
+def _pack(advisories) -> bytes | None:
+    return zlib.compress(json.dumps(advisories).encode()) if advisories else None
+
+
+def _without_advisory_items(entry: dict) -> dict:
+    """Lists show only the outcome counts. One result can hold 200 records."""
+    advisories = entry["advisories"]
+    if advisories:
+        entry["advisories"] = {
+            k: advisories.get(k) for k in ("status", "product", "version", "counts")
+        }
+    return entry
+
+
 def _row_to_dict(row) -> dict:
     d = dict(row)
     d["summary"] = json.loads(d["summary"]) if d.get("summary") else {}
     d["findings"] = json.loads(d["findings"]) if d.get("findings") else []
     d["provenance"] = json.loads(d["provenance"]) if d.get("provenance") else {}
+    packed = d.get("advisories")
+    d["advisories"] = json.loads(zlib.decompress(packed)) if packed else None
     return d

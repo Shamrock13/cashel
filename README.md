@@ -35,6 +35,7 @@ Implemented today:
 - Audit provenance (config SHA256 + engine version) on archived audits and in JSON/SARIF exports
 - Machine-readable parser fidelity registry (`GET /api/v1/vendors`)
 - Drift detection: scheduled audits emit an `audit.regression` webhook on new HIGH+ findings, and optionally when a known finding gets worse
+- Software advisories: ASA, FTD, FortiOS and PAN-OS versions compared with CVE Program records and the CISA known exploited list, updated daily or imported offline ([docs/advisories.md](docs/advisories.md))
 
 Partially implemented:
 
@@ -303,7 +304,7 @@ CLI reference: [docs/cli.md](docs/cli.md)
 | Live Connect | Pull and audit running configs over SSH |
 | History | Browse saved audits, compare previous runs, and view trends |
 | Schedules | Manage recurring SSH audits and alert behavior |
-| Settings | Configure auth, email, security settings, syslog, webhooks, alert thresholds, and app preferences |
+| Settings | Configure auth, email, security settings, syslog, webhooks, alert thresholds, advisory data, and app preferences |
 
 ---
 

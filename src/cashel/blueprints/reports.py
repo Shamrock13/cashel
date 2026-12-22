@@ -12,7 +12,7 @@ from flask import Blueprint, jsonify, render_template, request, send_file
 
 from cashel._helpers import _require_role
 from cashel.archive import get_entry
-from cashel.export import to_csv, to_json, to_sarif
+from cashel.export import advisories_to_csv, to_csv, to_json, to_sarif
 from cashel.extensions import limiter
 from cashel.remediation import generate_plan, plan_to_markdown, plan_to_pdf
 from cashel.reporter import (
@@ -119,6 +119,7 @@ def _viewer_context(path, filename):
         "generated_date": generated_date,
         "generated_time": generated_time,
         "findings": rows,
+        "advisories": metadata.get("advisories"),
     }
 
 
@@ -217,7 +218,8 @@ def evidence_bundle(report_id):
 
     Optional query param: ?compliance=pci,cis — filter/label compliance frameworks.
     Returns a ZIP with: audit_report.pdf, findings.csv, findings.json,
-    findings.sarif, and cover.pdf (one-page summary).
+    findings.sarif, cover.pdf (one-page summary), and advisories.csv when the
+    audit has an advisory result.
     """
     entry = get_entry(report_id)
     if not entry:
@@ -237,6 +239,7 @@ def evidence_bundle(report_id):
         compliance=compliance_param,
         output_path=audit_pdf_path,
         summary=entry.get("summary"),
+        advisories=entry.get("advisories"),
     )
 
     # ── Generate cover.pdf ─────────────────────────────────────────────────────
@@ -249,6 +252,8 @@ def evidence_bundle(report_id):
         zf.writestr("findings.json", to_json(entry))
         zf.writestr("findings.csv", to_csv(entry))
         zf.writestr("findings.sarif", to_sarif(entry))
+        if entry.get("advisories"):
+            zf.writestr("advisories.csv", advisories_to_csv(entry["advisories"]))
         with open(audit_pdf_path, "rb") as fh:
             zf.writestr("audit_report.pdf", fh.read())
         with open(cover_pdf_path, "rb") as fh:

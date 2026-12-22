@@ -50,6 +50,8 @@ Set `CASHEL_PDF_PAGE_FORMAT` to override the default `Letter` page size, or
 | `CASHEL_KEY_FILE` | **Yes** | `~/.config/cashel/cashel.key` | Path to the Fernet encryption key used to encrypt stored SSH passwords and API keys. Must persist across restarts. |
 | `CASHEL_KNOWN_HOSTS` | No | `known_hosts` beside `CASHEL_KEY_FILE` | Pinned SSH host keys of audited devices. Must persist across restarts. |
 | `CASHEL_SKIP_SCHEDULER` | No | unset | Set to `1` only when you run `python -m cashel.scheduler_service` yourself. |
+| `CASHEL_ADVISORY_REFRESH` | No | `1` | Set to `0` to stop the daily advisory download, for example on a server without internet access. |
+| `CASHEL_ADVISORY_DIR` | No | `advisories` beside `CASHEL_DB` | Where advisory data is kept. Must persist across restarts. |
 | `CASHEL_DB` | No | `/data/cashel.db` | SQLite database path. |
 | `UPLOAD_FOLDER` | No | `/tmp/cashel_uploads` | Temporary uploaded config storage. Use `/data/uploads` in Docker/Render so the path is writable. |
 | `REPORTS_FOLDER` | No | `/tmp/cashel_reports` | Generated report storage. Use `/data/reports` in Docker/Render. |

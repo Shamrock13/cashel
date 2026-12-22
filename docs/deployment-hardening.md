@@ -89,6 +89,7 @@ Restrict outbound access for:
 - Slack/Teams
 - SMTP
 - Syslog
+- Advisory data (`github.com`, `codeload.github.com`, `raw.githubusercontent.com`)
 - OIDC discovery/token/userinfo endpoints after SSO is implemented
 
 Use allowlists and monitor unexpected destinations.

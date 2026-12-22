@@ -254,6 +254,7 @@ from .blueprints.history import history_bp  # noqa: E402
 from .blueprints.schedules import schedules_bp  # noqa: E402
 from .blueprints.settings_bp import settings_bp  # noqa: E402
 from .blueprints.reports import reports_bp  # noqa: E402
+from .blueprints.advisories import advisories_bp  # noqa: E402
 from .blueprints.api_v1 import api_bp  # noqa: E402
 
 app.register_blueprint(auth_bp)
@@ -262,6 +263,7 @@ app.register_blueprint(history_bp)
 app.register_blueprint(schedules_bp)
 app.register_blueprint(settings_bp)
 app.register_blueprint(reports_bp)
+app.register_blueprint(advisories_bp)
 app.register_blueprint(api_bp)
 
 from .db import init_db  # noqa: E402

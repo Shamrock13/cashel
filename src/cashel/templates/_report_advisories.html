@@ -1,0 +1,39 @@
+{% set adv = report.advisories %}
+{% if adv %}
+  <div class="section-lbl"><h2>Software advisories</h2><span class="idx">04</span></div>
+  {% if adv.status != 'checked' %}
+  <div class="fallback-note">
+    <h3>Software version not checked</h3>
+    <p>{{ adv.note }}</p>
+  </div>
+  {% else %}
+  {% set shown = 40 %}
+  {% set rest = adv['items']|length - shown %}
+  <table class="meta-table">
+    <tr><td>Software</td><td>{{ adv.product_label }} {{ adv.version }} ({{ 'entered by hand' if adv.version_source == 'entered' else 'read from the config' }})</td></tr>
+    <tr><td>Affected</td><td>{{ adv.counts.affected }}</td></tr>
+    <tr><td>Needs verification</td><td>{{ adv.counts.needs_verification }}</td></tr>
+    <tr><td>Known exploited</td><td>{{ adv.counts.known_exploited }} of the above are in the CISA catalog</td></tr>
+    <tr><td>Unknown</td><td>{{ adv.counts.unknown }} records do not say whether this release is affected</td></tr>
+    <tr><td>Data checked</td><td>{{ adv.snapshot.checked_at }}{% if adv.snapshot.stale %} (more than 7 days old){% endif %}</td></tr>
+    <tr><td>Data SHA-256</td><td class="mono">{{ adv.snapshot.digest }}</td></tr>
+  </table>
+  <p>These are published CVEs for the software version. They do not change the security score.</p>
+  {% if adv['items'] %}
+  <table class="meta-table">
+    {% for item in adv['items'][:shown] %}
+    <tr>
+      <td class="mono">{{ item.cve }}<br />{{ item.severity }}{% if item.score %} {{ item.score }}{% endif %}</td>
+      <td>
+        {{ item.title }}<br />
+        <b>{{ 'Affected' if item.outcome == 'affected' else 'Needs verification' }}{% if item.known_exploited %}, known exploited{% endif %}.</b>
+        {{ item.evidence }}
+        {% if item.fixed_in %}Fixed in {{ item.fixed_in|join(', ') }}.{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if rest > 0 %}<p>{{ rest }} more, ranked lower, are in the JSON and advisory CSV exports.</p>{% endif %}
+  {% endif %}
+  {% endif %}
+{% endif %}
