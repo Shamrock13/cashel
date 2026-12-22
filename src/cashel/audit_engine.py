@@ -4,7 +4,7 @@ Extracts the vendor-dispatch logic and finding helpers so they can be
 imported without creating circular dependencies.
 """
 
-from ciscoconfparse import CiscoConfParse
+from .cisco_config import CiscoConfig
 
 from .asa_exposure import (
     acls_needing_deny,
@@ -215,7 +215,7 @@ def _normalize_asa_value(value: str) -> str:
 
 
 def _asa_obj_lines(parse):
-    return [obj for obj in parse.ConfigObjs if obj.text and not obj.text[:1].isspace()]
+    return [obj for obj in parse.lines if obj.text and not obj.text[:1].isspace()]
 
 
 def parse_asa_network_objects(parse):
@@ -574,13 +574,12 @@ def _asa_acl_read(parse):
 
     Returns (entries, unreadable_lines).
     """
-    cached = getattr(parse, "_cashel_acl_read", None)
-    if cached is not None:
-        return cached
+    if parse.acl_read is not None:
+        return parse.acl_read
     context = parse_asa_object_context(parse)
     resolver = AsaResolver(context)
     entries, unreadable = [], []
-    for obj in parse.ConfigObjs:
+    for obj in parse.lines:
         if not ACE_RE.match(obj.text):
             continue
         parsed = _parse_asa_acl_line(obj.text, context, resolver)
@@ -588,7 +587,7 @@ def _asa_acl_read(parse):
             entries.append(parsed)
         else:
             unreadable.append(obj.text.strip())
-    parse._cashel_acl_read = (entries, unreadable)
+    parse.acl_read = (entries, unreadable)
     return entries, unreadable
 
 
@@ -909,7 +908,7 @@ def _asa_coverage_findings(parse, vendor, metadata):
 
 
 def _audit_asa(filepath):
-    parse = CiscoConfParse(filepath, ignore_blank_lines=False)
+    parse = CiscoConfig(filepath)
     findings = (
         _check_any_any(parse)
         + _check_missing_logging(parse)
@@ -947,7 +946,7 @@ def _dispatch_vendor_audit(vendor: str, temp_path: str):
     """
     Run the appropriate auditor for the given vendor.
     Returns (findings, parse_obj_or_None, extra_data_or_None).
-    parse_obj is set for ASA/FTD (CiscoConfParse).
+    parse_obj is set for ASA/FTD (CiscoConfig).
     extra_data is set for Fortinet/pfSense (list of policy dicts).
 
     Rule quality checks (shadow detection) are appended to findings automatically

@@ -1,4 +1,3 @@
-import importlib.metadata
 import os
 import secrets
 import time
@@ -6,6 +5,7 @@ import time
 from flask import Flask, g, jsonify, render_template, request, url_for
 from flasgger import Swagger
 
+from . import __version__
 from .extensions import csrf, limiter
 from .runtime import DEMO_MODE
 from .archive import latest_audit_at
@@ -115,10 +115,7 @@ def _static_asset_version(filename: str) -> str:
         pass
     if version_parts:
         return "-".join(version_parts)
-    try:
-        return importlib.metadata.version("cashel")
-    except importlib.metadata.PackageNotFoundError:
-        return "dev"
+    return __version__
 
 
 @app.context_processor
@@ -126,7 +123,7 @@ def _static_asset_helpers():
     def static_asset(filename: str) -> str:
         return url_for("static", filename=filename, v=_static_asset_version(filename))
 
-    return {"static_asset": static_asset}
+    return {"static_asset": static_asset, "cashel_version": __version__}
 
 
 @app.before_request
@@ -214,14 +211,10 @@ def scheduler_health():
 @app.route("/health")
 def health():
     """Health summary — always public."""
-    try:
-        _version = importlib.metadata.version("cashel")
-    except importlib.metadata.PackageNotFoundError:
-        _version = "dev"
     return jsonify(
         {
             "ok": True,
-            "version": _version,
+            "version": __version__,
             "uptime_seconds": round(time.time() - _start_time),
             "scheduler_running": scheduler_running(),
             "last_audit_at": latest_audit_at(),

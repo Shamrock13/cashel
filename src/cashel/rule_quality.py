@@ -715,7 +715,7 @@ def run_rule_quality_checks(vendor: str, parse, extra_data) -> list:
     Args:
         vendor:     Vendor string (asa, ftd, paloalto, fortinet, pfsense, azure).
                     AWS SGs are excluded — their rules have no evaluation order.
-        parse:      CiscoConfParse object for asa/ftd; None for all other vendors.
+        parse:      CiscoConfig object for asa/ftd; None for all other vendors.
         extra_data: Parsed rules/policies list for non-Cisco vendors; None for asa/ftd.
 
     Returns a (possibly empty) list of finding dicts.  Never raises — errors are

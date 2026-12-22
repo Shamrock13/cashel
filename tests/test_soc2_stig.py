@@ -22,7 +22,7 @@ def _has(findings, tag):
 from cashel.compliance import check_soc2_compliance  # noqa: E402
 
 try:
-    from ciscoconfparse import CiscoConfParse as _CCP
+    from cashel.cisco_config import CiscoConfig
 
     _HAS_CISCO = True
 except ImportError:
@@ -33,7 +33,7 @@ def _asa_parse(text):
     fd, path = tempfile.mkstemp(suffix=".txt")
     with os.fdopen(fd, "w") as fh:
         fh.write(textwrap.dedent(text))
-    parse = _CCP(path, ignore_blank_lines=False)
+    parse = CiscoConfig(path)
     os.unlink(path)
     return parse
 

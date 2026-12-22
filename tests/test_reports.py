@@ -763,7 +763,7 @@ class TestModalMarkup(unittest.TestCase):
         self.assertIn('id="trendsChartSvg"', body)
         self.assertIn('stroke-dasharray="2 3"', body)
 
-    def test_template_versions_are_platform_200(self):
+    def test_template_version_comes_from_the_package(self):
         body = self._index_template()
         legacy_report_template_path = os.path.join(
             os.path.dirname(__file__),
@@ -773,7 +773,7 @@ class TestModalMarkup(unittest.TestCase):
             "report_template.html",
         )
 
-        self.assertIn("Cashel v2.1.0", body)
+        self.assertIn("Cashel v{{ cashel_version }}", body)
         self.assertFalse(os.path.exists(legacy_report_template_path))
         self.assertNotIn("1.5.1", body)
 

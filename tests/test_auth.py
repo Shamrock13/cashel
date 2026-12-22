@@ -365,7 +365,7 @@ class TestWebAuth(unittest.TestCase):
         finally:
             self._teardown(tmp, orig, orig_conn)
 
-    def test_query_api_key_auth_still_grants_access_by_default_and_audits(self):
+    def test_query_api_key_auth_works_when_turned_on_and_audits(self):
         client, tmp, orig, orig_conn = self._setup()
         orig_allow_query = os.environ.get("CASHEL_ALLOW_QUERY_API_KEY")
         try:
@@ -376,7 +376,7 @@ class TestWebAuth(unittest.TestCase):
             from cashel.settings import save_settings, get_settings
 
             save_settings({**get_settings(), "auth_enabled": True})
-            os.environ.pop("CASHEL_ALLOW_QUERY_API_KEY", None)
+            os.environ["CASHEL_ALLOW_QUERY_API_KEY"] = "true"
 
             with self.assertLogs("cashel._helpers", level="WARNING") as logs:
                 resp = client.get(f"/schedules?api_key={api_key}")
@@ -453,7 +453,7 @@ class TestWebAuth(unittest.TestCase):
             from cashel.settings import save_settings, get_settings
 
             save_settings({**get_settings(), "auth_enabled": True})
-            os.environ["CASHEL_ALLOW_QUERY_API_KEY"] = "off"
+            os.environ.pop("CASHEL_ALLOW_QUERY_API_KEY", None)
 
             resp = client.get("/schedules", headers={"X-API-Key": api_key})
 
@@ -475,7 +475,7 @@ class TestWebAuth(unittest.TestCase):
             from cashel.settings import save_settings, get_settings
 
             save_settings({**get_settings(), "auth_enabled": True})
-            os.environ.pop("CASHEL_ALLOW_QUERY_API_KEY", None)
+            os.environ["CASHEL_ALLOW_QUERY_API_KEY"] = "true"
 
             with self.assertLogs("cashel._helpers", level="WARNING") as logs:
                 resp = client.get(f"/api/v1/audit?api_key={secret_key}")

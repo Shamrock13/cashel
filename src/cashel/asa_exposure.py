@@ -251,7 +251,7 @@ def acls_needing_deny(parse, entries) -> list[str]:
 
 def read_problems(parse, unreadable) -> list[str]:
     """Reasons this config cannot be trusted as a complete read."""
-    lines = [obj.text for obj in parse.ConfigObjs]
+    lines = [obj.text for obj in parse.lines]
     problems = []
     if not any(_CONFIG_STATEMENT_RE.match(line) for line in lines):
         problems.append("no Cisco configuration statements were found in this file")

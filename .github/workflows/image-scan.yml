@@ -1,0 +1,55 @@
+name: Image scan
+
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+    branches: [main, staging]
+  schedule:
+    - cron: '23 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  image-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Build image
+        run: docker build --pull -t cashel-scan:${{ github.sha }} .
+
+      - name: Scan image
+        id: scan
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6  # v7.4.3
+        env:
+          GRYPE_DB_MAX_ALLOWED_BUILT_AGE: 72h
+          GRYPE_DB_VALIDATE_AGE: "true"
+        with:
+          image: cashel-scan:${{ github.sha }}
+          output-format: json
+          output-file: grype.json
+          fail-build: false
+
+      - name: Download the CISA known exploited list
+        run: >
+          curl --fail --silent --show-error --location --retry 3 --output kev.json
+          https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json
+
+      - name: Assess
+        run: |
+          python3 .github/scripts/triage_image_scan.py grype.json kev.json > summary.md && code=0 || code=$?
+          cat summary.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $code
+
+      - name: Keep the raw reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: image-scan
+          path: |
+            grype.json
+            kev.json
+          retention-days: 14

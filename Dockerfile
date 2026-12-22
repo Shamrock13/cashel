@@ -1,8 +1,9 @@
-# Refresh digest quarterly for security patches
-FROM python:3.11-slim@sha256:233de06753d30d120b1a3ce359d8d3be8bda78524cd8f520c99883bfe33964cf
+# Dependabot proposes new digests weekly
+FROM python:3.11-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf
 
-# libatomic1 is needed by the Node.js runtime bundled with Playwright
-RUN apt-get update && apt-get install -y --no-install-recommends curl libatomic1 \
+# The upgrade picks up Debian fixes released after the base image was built.
+# libatomic1 is needed by the Node.js runtime bundled with Playwright.
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends curl libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -15,6 +16,7 @@ COPY requirements.txt .
 # the image smaller while preserving Playwright's bundled browser runtime.
 RUN mkdir -p /ms-playwright \
     && pip install -r requirements.txt \
+    && pip uninstall -y setuptools wheel \
     && python -m playwright install --with-deps --only-shell chromium
 
 # Copy source

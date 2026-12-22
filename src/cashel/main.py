@@ -3,6 +3,7 @@ import sys
 
 import typer
 from pathlib import Path
+from . import __version__
 from .reporter import generate_report
 from .audit_engine import (
     _build_summary,
@@ -77,7 +78,7 @@ def audit(
     """Cashel - Firewall configuration auditing tool"""
 
     if not file:
-        typer.echo("Cashel v2.1.0")
+        typer.echo(f"Cashel v{__version__}")
         typer.echo("Usage: python3 src/cashel/main.py --file config.txt --vendor asa")
         raise typer.Exit()
 
@@ -96,7 +97,7 @@ def audit(
     from .fidelity import vendor_fidelity
 
     fid = vendor_fidelity(vendor)
-    typer.echo(f"\nCashel v2.1.0 — Starting audit of {file} ({vendor})")
+    typer.echo(f"\nCashel v{__version__} — Starting audit of {file} ({vendor})")
     typer.echo(
         f"Parser fidelity: {fid['maturity']} (enrichment: {fid['enrichment']})\n"
     )

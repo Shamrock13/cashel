@@ -7,7 +7,7 @@ and intrusion-policy references.
 
 import re
 
-from ciscoconfparse import CiscoConfParse
+from .cisco_config import CiscoConfig
 
 from .audit_engine import (
     TELNET_ACCESS_RE,
@@ -134,8 +134,8 @@ def is_ftd_config(content: str) -> bool:
 
 
 def parse_ftd(filepath):
-    """Parse an FTD running config using CiscoConfParse (LINA/ASA-compatible CLI)."""
-    return CiscoConfParse(filepath, ignore_blank_lines=False)
+    """Parse an FTD running config using CiscoConfig (LINA/ASA-compatible CLI)."""
+    return CiscoConfig(filepath)
 
 
 # ── Individual checks ─────────────────────────────────────────────────────────

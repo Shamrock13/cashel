@@ -52,7 +52,6 @@ _AUTH_EXEMPT_ENDPOINTS = {
 }
 
 _TRUTHY_ENV_VALUES = {"1", "true", "yes", "on"}
-_FALSEY_ENV_VALUES = {"0", "false", "no", "off"}
 
 # Swagger UI static assets can stay public; the docs UI/spec routes are gated below.
 _AUTH_EXEMPT_PATH_PREFIXES = ("/flasgger_static/",)
@@ -69,8 +68,8 @@ def api_docs_public_enabled() -> bool:
 def query_api_key_allowed() -> bool:
     """Return whether deprecated ?api_key= authentication is still accepted."""
     return (
-        os.environ.get("CASHEL_ALLOW_QUERY_API_KEY", "true").strip().lower()
-        not in _FALSEY_ENV_VALUES
+        os.environ.get("CASHEL_ALLOW_QUERY_API_KEY", "").strip().lower()
+        in _TRUTHY_ENV_VALUES
     )
 
 
