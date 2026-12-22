@@ -39,10 +39,10 @@ class Scheduler:
 
     def tick(self, now: datetime | None = None) -> None:
         """Run one pass: check in, keep leases alive, and start due audits."""
-        from .schedule_store import list_schedules, record_interrupted
+        from .schedule_store import list_schedules
+        from .scheduler_runner import report_interrupted
 
         now = now or datetime.now(timezone.utc)
-        schedule_runs.beat()
         for run, thread in list(self._active.items()):
             if thread.is_alive():
                 run.renew()
@@ -54,20 +54,35 @@ class Scheduler:
             logger.warning("Repeating interrupted audit for %s", run.schedule_id)
             self._start(run)
         for schedule_id in lost:
-            record_interrupted(schedule_id)
+            report_interrupted(schedule_id)
 
+        failed = None
         for schedule in list_schedules():
-            if not schedule["enabled"]:
-                continue
-            due = schedule_runs.last_due(schedule, now)
-            if (now - due).total_seconds() > schedule_runs.MISSED_RUN_GRACE:
-                continue
-            if schedule_runs.claim(schedule["id"], due, self.owner):
-                self._start(Run(schedule["id"], schedule_runs._key(due), self.owner))
+            try:
+                self._start_if_due(schedule, now)
+            except Exception as exc:  # noqa: BLE001
+                # One unreadable schedule must not hold up the others.
+                logger.exception("Schedule %s could not be checked", schedule["id"])
+                failed = exc
 
         if time.monotonic() - self._last_prune > 3600 or not self._last_prune:
             self._last_prune = time.monotonic()
             schedule_runs.prune()
+
+        # Checked in last, so a pass that keeps failing shows up as a stopped
+        # scheduler in /health/scheduler.
+        if failed:
+            raise failed
+        schedule_runs.beat()
+
+    def _start_if_due(self, schedule: dict, now: datetime) -> None:
+        if not schedule["enabled"]:
+            return
+        due = schedule_runs.last_due(schedule, now)
+        if (now - due).total_seconds() > schedule_runs.MISSED_RUN_GRACE:
+            return
+        if schedule_runs.claim(schedule["id"], due, self.owner):
+            self._start(Run(schedule["id"], schedule_runs._key(due), self.owner))
 
     def _start(self, run: Run) -> None:
         thread = threading.Thread(target=self._execute, args=(run,), daemon=True)

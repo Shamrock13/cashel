@@ -4,6 +4,9 @@ Extracts the vendor-dispatch logic and finding helpers so they can be
 imported without creating circular dependencies.
 """
 
+import re
+from collections import Counter
+
 from ._vendor_helpers import read_config_text
 from .cisco_config import CiscoConfig
 
@@ -85,31 +88,31 @@ def _wrap_compliance(s):
     }
 
 
+_TAG_RE = re.compile(r"\s*\[([A-Z0-9-]+)\]")
+
+
+def _tag(finding) -> str:
+    """The tag a message starts with, such as HIGH or PCI-HIGH.
+
+    Only the start counts. Rule names appear later in the message, and a rule
+    called "PCI-WEB" must not turn its finding into a compliance note.
+    """
+    match = _TAG_RE.match(_finding_msg(finding))
+    return match.group(1) if match else ""
+
+
 def _sort_findings(findings: list) -> list:
     def priority(f):
-        msg = _finding_msg(f)
-        if INCOMPLETE_TAG in msg:
+        if INCOMPLETE_TAG in _finding_msg(f):
             return -1
-        is_comp = any(
-            x in msg for x in ("PCI-", "CIS-", "NIST-", "HIPAA-", "SOC2-", "STIG-")
-        )
-        if "[CRITICAL]" in msg and not is_comp:
-            return 0
-        if "[HIGH]" in msg and not is_comp:
-            return 1
-        if "[MEDIUM]" in msg and not is_comp:
-            return 2
-        if "STIG-CAT-I]" in msg:
+        tag = _tag(f)
+        if tag in ("CRITICAL", "HIGH", "MEDIUM"):
+            return ("CRITICAL", "HIGH", "MEDIUM").index(tag)
+        if tag == "STIG-CAT-I" or tag.endswith("-HIGH"):
             return 3
-        if "HIGH" in msg and is_comp:
-            return 3
-        if "STIG-CAT-II]" in msg:
+        if tag == "STIG-CAT-II" or tag.endswith("-MEDIUM"):
             return 4
-        if "MEDIUM" in msg and is_comp:
-            return 4
-        if "[LOW]" in msg:
-            return 6
-        return 5
+        return 6 if tag == "LOW" else 5
 
     return sorted(findings, key=priority)
 
@@ -127,56 +130,32 @@ def audit_problems(findings) -> list[str]:
 
 
 def _build_summary(findings):
-    def _count(tag):
-        return len([f for f in findings if tag in _finding_msg(f)])
-
-    _comp_tags = ["PCI-", "CIS-", "NIST-", "HIPAA-", "SOC2-", "STIG-"]
-    critical = [
-        f
-        for f in findings
-        if "[CRITICAL]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
-    high = [
-        f
-        for f in findings
-        if "[HIGH]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
-    medium = [
-        f
-        for f in findings
-        if "[MEDIUM]" in _finding_msg(f)
-        and not any(x in _finding_msg(f) for x in _comp_tags)
-    ]
+    counts = Counter(_tag(f) for f in findings)
+    critical, high, medium = counts["CRITICAL"], counts["HIGH"], counts["MEDIUM"]
     problems = audit_problems(findings)
     # A failed or partial read says nothing about the rules that were not seen,
     # so it gets no score instead of a misleading one.
-    score = (
-        None
-        if problems
-        else max(0, 100 - len(critical) * 20 - len(high) * 10 - len(medium) * 3)
-    )
+    score = None if problems else max(0, 100 - critical * 20 - high * 10 - medium * 3)
     return {
         "status": "incomplete" if problems else "complete",
         "incomplete_reasons": problems,
-        "critical": len(critical),
-        "high": len(high),
-        "medium": len(medium),
-        "low": _count("[LOW]"),
-        "pci_high": _count("PCI-HIGH"),
-        "pci_medium": _count("PCI-MEDIUM"),
-        "cis_high": _count("CIS-HIGH"),
-        "cis_medium": _count("CIS-MEDIUM"),
-        "nist_high": _count("NIST-HIGH"),
-        "nist_medium": _count("NIST-MEDIUM"),
-        "hipaa_high": _count("HIPAA-HIGH"),
-        "hipaa_medium": _count("HIPAA-MEDIUM"),
-        "soc2_high": _count("SOC2-HIGH"),
-        "soc2_medium": _count("SOC2-MEDIUM"),
-        "stig_cat_i": _count("STIG-CAT-I]"),
-        "stig_cat_ii": _count("STIG-CAT-II]"),
-        "stig_cat_iii": _count("STIG-CAT-III]"),
+        "critical": critical,
+        "high": high,
+        "medium": medium,
+        "low": counts["LOW"],
+        "pci_high": counts["PCI-HIGH"],
+        "pci_medium": counts["PCI-MEDIUM"],
+        "cis_high": counts["CIS-HIGH"],
+        "cis_medium": counts["CIS-MEDIUM"],
+        "nist_high": counts["NIST-HIGH"],
+        "nist_medium": counts["NIST-MEDIUM"],
+        "hipaa_high": counts["HIPAA-HIGH"],
+        "hipaa_medium": counts["HIPAA-MEDIUM"],
+        "soc2_high": counts["SOC2-HIGH"],
+        "soc2_medium": counts["SOC2-MEDIUM"],
+        "stig_cat_i": counts["STIG-CAT-I"],
+        "stig_cat_ii": counts["STIG-CAT-II"],
+        "stig_cat_iii": counts["STIG-CAT-III"],
         "total": len(findings),
         "score": score,
     }
@@ -1075,7 +1054,7 @@ def run_compliance_checks(
         # Compliance checks need both raw content and parsed policies;
         # extra_data from run_vendor_audit is the policies list.
         try:
-            with open(temp_path) as _fh:
+            with open(temp_path, encoding="utf-8", errors="replace") as _fh:
                 _content = _fh.read()
         except OSError:
             _content = ""

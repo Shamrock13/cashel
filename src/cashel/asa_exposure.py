@@ -183,22 +183,49 @@ def check_management_access(parse, vendor):
     return findings
 
 
+def is_default_community(community: str) -> bool:
+    return community.strip("\"'").lower() in _DEFAULT_COMMUNITIES
+
+
+def show_community(community: str) -> str:
+    """Default strings are public knowledge. Any other one is a password."""
+    return community if is_default_community(community) else "<redacted>"
+
+
+def read_snmp_line(line: str) -> tuple[str, str] | None:
+    """Return (community, the line without a secret), or None if it has none."""
+    tokens = line.split()
+    if (
+        "community" not in tokens
+        or tokens[0] != "snmp-server"
+        or tokens[1] not in {"community", "host"}
+    ):
+        return None
+    index = tokens.index("community") + 1
+    if tokens[1] == "community" and tokens[index : index + 1] in (["0"], ["8"]):
+        index += 1
+    if index >= len(tokens):
+        return None
+    community = tokens[index]
+    tokens[index] = show_community(community)
+    return community, " ".join(tokens)
+
+
+def snmp_line(line: str) -> str:
+    """An snmp-server line that is safe to put in a finding."""
+    read = read_snmp_line(line)
+    return read[1] if read else line.strip()
+
+
 def check_snmp_communities(parse, vendor):
     """SNMP v1/v2c community strings, with default strings rated higher."""
     findings = []
     for obj in parse.find_objects(r"^snmp-server\s"):
-        tokens = obj.text.split()
-        if "community" not in tokens or tokens[1] not in {"community", "host"}:
+        read = read_snmp_line(obj.text)
+        if read is None:
             continue
-        index = tokens.index("community") + 1
-        if tokens[1] == "community" and tokens[index : index + 1] in (["0"], ["8"]):
-            index += 1
-        if index >= len(tokens):
-            continue
-        default = tokens[index].lower() in _DEFAULT_COMMUNITIES
-        if not default:
-            tokens[index] = "<redacted>"
-        line = " ".join(tokens)
+        community, line = read
+        default = is_default_community(community)
         severity = "HIGH" if default else "MEDIUM"
         findings.append(
             _management_finding(

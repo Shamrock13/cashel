@@ -64,7 +64,7 @@ Scheduled audits run in one process of their own, started by Gunicorn's master. 
 - The process re-reads schedules every few seconds, so edits, pauses and deletes need no restart.
 - Each due run is claimed in SQLite first. If two copies of Cashel share a database during a deployment, the run still happens once.
 - A run that is up to 5 minutes late (for example after a restart) still starts. Later than that, it waits for its next slot.
-- If the scheduler dies during an SSH pull, the run is repeated once. If it dies while saving, the schedule shows an error instead, to avoid duplicate records and alerts.
+- If the scheduler dies during an SSH pull, the run is repeated once. If it dies while saving or sending alerts, the schedule shows an error instead, and the error alert goes out if the schedule has one. The audit is not repeated, to avoid duplicate records and alerts.
 - At most 3 scheduled audits run at the same time.
 
 To run the scheduler as a separate container or service, set `CASHEL_SKIP_SCHEDULER=1` on the web service and run `python -m cashel.scheduler_service` with the same environment and data volume.

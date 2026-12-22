@@ -317,16 +317,6 @@ def record_run(entry_id: str, status: str, error: str | None = None):
     conn.commit()
 
 
-def record_interrupted(entry_id: str):
-    """Report a run that stopped part way and could not be repeated."""
-    record_run(
-        entry_id,
-        "error",
-        "The scheduler stopped during this audit. Check Audit History, "
-        "then use Run now if the result is missing.",
-    )
-
-
 def _read_secret(entry_id: str, column: str) -> str:
     row = (
         get_conn()

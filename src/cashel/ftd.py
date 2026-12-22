@@ -20,6 +20,7 @@ from .audit_engine import (
     _asa_metadata,
 )
 from .asa_exposure import (
+    snmp_line,
     acls_needing_deny,
     check_management_access,
     check_open_services,
@@ -358,7 +359,7 @@ def _check_snmp_community(parse):
         _f(
             "HIGH",
             "protocol",
-            f"[HIGH] SNMPv1/v2c community string in use: {r.text.strip()}",
+            f"[HIGH] SNMPv1/v2c community string in use: {snmp_line(r.text)}",
             "Migrate to SNMPv3 with authentication and encryption (authPriv). "
             "SNMPv1/v2c transmit community strings in cleartext and lack per-user auth.",
         )

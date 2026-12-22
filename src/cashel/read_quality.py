@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+from ._vendor_helpers import has_azure_rules
+
 _JUNOS_STATEMENT_RE = re.compile(
     r"^\s*(?:set|deactivate)\s+(?:version|system|interfaces|security|groups|applications|"
     r"routing-options|protocols|policy-options|firewall|snmp|logical-systems|vlans)\b"
@@ -15,6 +17,15 @@ _JUNOS_STATEMENT_RE = re.compile(
     r"from-zone|firewall)\b[^;{]*[;{]",
     re.MULTILINE,
 )
+
+# FortiOS also uses "set interface ..." lines, which look like Junos statements.
+_FORTIOS_RE = re.compile(r"^\s*config (?:system|firewall)\b", re.MULTILINE)
+
+
+def _is_aws_group(item) -> bool:
+    return isinstance(item, dict) and bool(
+        {"GroupId", "GroupName", "IpPermissions"} & item.keys()
+    )
 
 
 def _open_braces(text: str) -> int:
@@ -26,13 +37,19 @@ def _open_braces(text: str) -> int:
 def read_problems(vendor: str, text: str, parsed) -> list[str]:
     """Reasons the file is not a complete export for this vendor."""
     if vendor in {"aws", "azure", "gcp"}:
-        return [] if parsed else ["the file contains no firewall rules or groups"]
+        if not parsed:
+            return ["the file contains no firewall rules or groups"]
+        if vendor == "aws" and not any(_is_aws_group(item) for item in parsed):
+            return ["no AWS security groups were found in this file"]
+        if vendor == "azure" and not any(has_azure_rules(item) for item in parsed):
+            return ["no Azure network security groups were found in this file"]
+        return []
     if vendor == "pfsense":
         if re.search(r"<filter[\s/>]", text):
             return []
         return ["no <filter> section was found in this file"]
     if vendor == "juniper":
-        if not _JUNOS_STATEMENT_RE.search(text):
+        if _FORTIOS_RE.search(text) or not _JUNOS_STATEMENT_RE.search(text):
             return ["no Junos configuration statements were found in this file"]
         if _open_braces(text) > 0:
             return ["the config stops in the middle of a section"]
@@ -42,6 +59,8 @@ def read_problems(vendor: str, text: str, parsed) -> list[str]:
                 "only default policies are checked in an nftables JSON export. "
                 "Audit the text from 'nft list ruleset' to check every rule"
             ]
+        if not re.search(r"\btable\s+\w+|\bchain\s+\w+\s*\{", text):
+            return ["no nftables tables were found in this file"]
         if _open_braces(text) > 0:
             return ["the ruleset stops in the middle of a table"]
     if vendor == "iptables":

@@ -197,12 +197,16 @@ def _require_auth_impl(demo_mode: bool):
     if session.get("authenticated") and session.get("user_id"):
         lifetime = settings.get("session_lifetime_minutes", 480)
         if time.time() - session.get("last_seen", 0) < lifetime * 60:
-            session["last_seen"] = time.time()
-            g.auth_method = "session"
             from .user_store import get_user_by_id
 
-            g.current_user = get_user_by_id(session["user_id"])
-            return
+            # A deleted user must not pass: no user means "login is off" to
+            # _require_role, which then allows everything.
+            user = get_user_by_id(session["user_id"])
+            if user:
+                session["last_seen"] = time.time()
+                g.auth_method = "session"
+                g.current_user = user
+                return
         session.clear()
 
     # Not authenticated

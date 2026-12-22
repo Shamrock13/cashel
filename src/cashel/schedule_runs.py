@@ -113,8 +113,9 @@ class Run:
         """Return False when another scheduler has taken this run over."""
         return self._update("status='saving'", (), "status='running'")
 
-    def finish(self) -> None:
-        self._update(
+    def finish(self) -> bool:
+        """Close the run. Returns False if it is not ours, or already closed."""
+        return self._update(
             "status='done', finished_at=?",
             (time.time(),),
             "status IN ('running', 'saving')",

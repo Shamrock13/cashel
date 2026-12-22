@@ -145,8 +145,7 @@ def schedules_delete(schedule_id):
     if DEMO_MODE:
         return jsonify({"error": "Schedules are read-only in demo mode."}), 403
     deleted = delete_schedule(schedule_id)
-    if deleted:
-        return jsonify({"deleted": deleted})
+    return jsonify({"deleted": deleted})
 
 
 @schedules_bp.route("/schedules/<schedule_id>/run", methods=["POST"])

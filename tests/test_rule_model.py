@@ -527,3 +527,85 @@ def test_a_policy_with_thousands_of_rules_is_audited_quickly(tmp_path):
     shadowed = [f for f in findings if f["id"] == "CASHEL-FORTINET-REDUNDANCY-001"]
     assert [f["rule_id"] for f in shadowed] == ["9001"]
     assert shadowed[0]["metadata"]["shadowing_policy_id"] == "5000"
+
+
+# ── Summary, wrong files and secrets ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize("word", ["PCI", "CIS", "NIST", "HIPAA", "SOC2", "STIG"])
+def test_a_framework_word_in_a_rule_name_does_not_hide_the_finding(audit, word):
+    from cashel.audit_engine import _build_summary
+
+    config = (
+        "access-list {0} extended permit ip any any\n"
+        "access-list {0} extended deny ip any any log\n"
+        "access-group {0} in interface outside\n"
+    )
+    plain = _build_summary(audit("asa", config.format("OUTSIDE")))
+    named = _build_summary(audit("asa", config.format(f"{word}-OUTSIDE")))
+    assert plain["critical"] and plain["score"] < 100
+    assert named == plain
+
+
+WRONG_FILES = [
+    ("nftables", "iptables.txt"),
+    ("juniper", "fortinet_fortigate.txt"),
+    ("aws", "gcp_vpc_firewall.json"),
+    ("aws", "azure_nsg.json"),
+    ("azure", "gcp_vpc_firewall.json"),
+    ("azure", "aws_security_groups.json"),
+]
+
+
+@pytest.mark.parametrize("vendor, name", WRONG_FILES)
+def test_another_vendors_file_is_incomplete(audit, vendor, name):
+    from pathlib import Path
+
+    from cashel.audit_engine import _build_summary
+
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    text = (examples / name).read_text(encoding="utf-8")
+    summary = _build_summary(audit(vendor, text))
+    assert (summary["status"], summary["score"]) == ("incomplete", None)
+
+
+@pytest.mark.parametrize("framework", [None, "cis", "pci", "nist", "stig"])
+@pytest.mark.parametrize(
+    "vendor, text",
+    [
+        ("asa", "snmp-server community {0}\n" + DENY),
+        ("ftd", "NGFW Version 7.4.1\nsnmp-server community {0}\n" + DENY),
+        (
+            "juniper",
+            "set version 21.4R1\nset snmp community {0} authorization read-only\n",
+        ),
+    ],
+)
+def test_snmp_communities_stay_out_of_findings(audit, vendor, text, framework):
+    findings = audit(vendor, text.format("s3cretRO"), framework)
+    assert "s3cretRO" not in str(findings)
+    if framework is None:
+        assert "<redacted>" in str(findings)
+        # The default strings are no secret, and worth naming.
+        assert "public" in str(audit(vendor, text.format("public"), framework))
+
+
+@pytest.mark.parametrize(
+    "vendor, name",
+    [
+        ("juniper", "juniper_srx.txt"),
+        ("iptables", "iptables.txt"),
+        ("nftables", "nftables.txt"),
+    ],
+)
+def test_a_config_with_other_text_encoding_is_read(tmp_path, vendor, name):
+    from pathlib import Path
+
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    plain = (examples / name).read_bytes()
+    path = tmp_path / "config.txt"
+    path.write_bytes(plain + "\n# caf\u00e9\n".encode("latin-1"))
+    findings, parse, extra = run_vendor_audit(vendor, str(path))
+    expected = run_vendor_audit(vendor, str(examples / name))[0]
+    assert len(findings) == len(expected)
+    run_compliance_checks(vendor, "cis", parse, extra, str(path))

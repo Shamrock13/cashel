@@ -78,7 +78,7 @@ def parse_azure_nsg(filepath):
     Returns (list[nsg_dict], error_str_or_None).
     """
     try:
-        with open(filepath, "r") as f:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
             data = json.load(f)
     except Exception as e:
         return None, f"Failed to parse Azure NSG JSON: {e}"
